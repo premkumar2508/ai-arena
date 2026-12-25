@@ -18,7 +18,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { api, WS_BASE } from "@/lib/api";
+import { api } from "@/lib/api";
 import type { Conversation, Message } from "@/lib/types";
 import { StatusBadge } from "@/components/StatusBadge";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
@@ -268,9 +268,13 @@ export default function LiveConversationRoomPage() {
 
   useEffect(() => {
     load();
+    let ws: WebSocket | null = null;
+    let cancelled = false;
 
-    const ws = new WebSocket(`${WS_BASE}/ws?conversation_id=${id}`);
-    ws.onmessage = (event) => {
+    api.getWebSocketUrl(id).then((wsUrl) => {
+      if (cancelled) return;
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "agent_thinking") {
@@ -321,9 +325,13 @@ export default function LiveConversationRoomPage() {
       } catch {
         // ignore malformed event
       }
-    };
+      };
+    });
 
-    return () => ws.close();
+    return () => {
+      cancelled = true;
+      ws?.close();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 

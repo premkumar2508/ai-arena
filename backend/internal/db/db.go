@@ -50,8 +50,22 @@ func (d *Database) Migrate(ctx context.Context) error {
 	if _, err := d.Pool.Exec(ctx, initMigrationSQL); err != nil {
 		return err
 	}
-	_, err := d.Pool.Exec(ctx, `UPDATE agents SET model = 'gemini-3.5-flash-lite' WHERE model IN ('gemini-2.5-flash', 'gemini-2.0-flash')`)
-	return err
+	// Ensure per-user isolation columns exist on existing databases
+	alterStmts := []string{
+		`ALTER TABLE agents ADD COLUMN IF NOT EXISTS user_id TEXT`,
+		`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS user_id TEXT`,
+		`ALTER TABLE api_usage ADD COLUMN IF NOT EXISTS user_id TEXT`,
+		`CREATE INDEX IF NOT EXISTS idx_agents_user_id ON agents(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_conversations_user_id ON conversations(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_api_usage_user_id ON api_usage(user_id)`,
+		`UPDATE agents SET model = 'gemini-3.5-flash-lite' WHERE model IN ('gemini-2.5-flash', 'gemini-2.0-flash')`,
+	}
+	for _, stmt := range alterStmts {
+		if _, err := d.Pool.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *Database) SeedPresets(ctx context.Context) error {

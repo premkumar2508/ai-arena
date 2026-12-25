@@ -6,6 +6,7 @@ import type {
   Message,
   SystemStatus,
 } from "./types";
+import { getAuthToken } from "./auth";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
@@ -13,10 +14,15 @@ export const WS_BASE =
   process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8080";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token =
+    path === "/api/status" || path === "/api/models"
+      ? null
+      : await getAuthToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
     cache: "no-store",
@@ -110,15 +116,25 @@ export const api = {
       body: JSON.stringify({ content, target }),
     }),
   exportUrl: (id: string) => `${API_BASE}/api/conversations/${id}/export`,
+  getWebSocketUrl: async (conversationId: string): Promise<string> => {
+    const token = await getAuthToken();
+    const q = new URLSearchParams({ conversation_id: conversationId });
+    if (token) q.set("token", token);
+    return `${WS_BASE}/ws?${q.toString()}`;
+  },
   synthesizeSpeech: async (
     text: string,
     voice: string,
     conversationId?: string,
     model?: string
   ): Promise<Blob> => {
+    const token = await getAuthToken();
     const res = await fetch(`${API_BASE}/api/tts`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: JSON.stringify({
         text,
         voice,

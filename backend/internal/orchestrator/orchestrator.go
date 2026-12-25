@@ -459,17 +459,21 @@ func (o *Orchestrator) failConversation(convID, msg string) {
 }
 
 func (o *Orchestrator) recordUsage(convID, agentID, model string, inTok, outTok, latencyMs int, status, errMsg string) {
-	var convPtr, agentPtr *string
+	var convPtr, agentPtr, userPtr *string
 	if convID != "" {
 		convPtr = &convID
+		var uid *string
+		if err := o.database.Pool.QueryRow(context.Background(), `SELECT user_id FROM conversations WHERE id = $1`, convID).Scan(&uid); err == nil && uid != nil && *uid != "" {
+			userPtr = uid
+		}
 	}
 	if agentID != "" {
 		agentPtr = &agentID
 	}
 	_, _ = o.database.Pool.Exec(context.Background(), `
-		INSERT INTO api_usage (conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message)
-		VALUES ($1, $2, 'gemini', $3, $4, $5, $6, $7, $8)
-	`, convPtr, agentPtr, model, inTok, outTok, latencyMs, status, errMsg)
+		INSERT INTO api_usage (user_id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message)
+		VALUES ($1, $2, $3, 'gemini', $4, $5, $6, $7, $8, $9)
+	`, userPtr, convPtr, agentPtr, model, inTok, outTok, latencyMs, status, errMsg)
 }
 
 func buildSystemPrompt(conv *models.Conversation, self, other *models.Agent) string {

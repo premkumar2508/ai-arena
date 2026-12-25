@@ -16,7 +16,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { api, WS_BASE } from "@/lib/api";
+import { api } from "@/lib/api";
 import type { Agent, Conversation, Message } from "@/lib/types";
 import {
   findVoiceByName,
@@ -184,8 +184,12 @@ function VoiceCallStudioInner() {
         setError(err instanceof Error ? err.message : "Failed to load call")
       );
 
-    const ws = new WebSocket(`${WS_BASE}/ws?conversation_id=${selectedConvId}`);
-    ws.onmessage = (event) => {
+    let ws: WebSocket | null = null;
+    let cancelled = false;
+    api.getWebSocketUrl(selectedConvId).then((wsUrl) => {
+      if (cancelled) return;
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "agent_thinking") {
@@ -228,10 +232,12 @@ function VoiceCallStudioInner() {
       } catch {
         // ignore malformed event
       }
-    };
+      };
+    });
 
     return () => {
-      ws.close();
+      cancelled = true;
+      ws?.close();
       stopSpeech();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

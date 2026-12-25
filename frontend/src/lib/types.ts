@@ -95,6 +95,7 @@ export interface APIUsage {
 export interface SystemStatus {
   database_connected: boolean;
   gemini_configured: boolean;
+  auth_enabled?: boolean;
   gemini_model: string;
   gemini_tts_model?: string;
   gemini_tts_models?: string[];

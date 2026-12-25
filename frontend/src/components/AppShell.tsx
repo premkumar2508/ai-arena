@@ -12,6 +12,7 @@ import {
   ChevronRight,
   History,
   LayoutDashboard,
+  LogOut,
   Menu,
   Moon,
   Plus,
@@ -22,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useTheme } from "./ThemeProvider";
+import { useAuth } from "./AuthProvider";
 import { api } from "@/lib/api";
 import type { SystemStatus } from "@/lib/types";
 
@@ -39,6 +41,7 @@ const navItems = [
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
+  const { user, authEnabled, signOut } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -54,6 +57,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     navItems.find((i) =>
       i.href === "/" ? pathname === "/" : pathname.startsWith(i.href)
     )?.label || "Live Conversation Room";
+
+  if (pathname.startsWith("/auth")) {
+    return <>{children}</>;
+  }
 
   return (
     <div className="flex min-h-screen bg-bg text-text">
@@ -146,6 +153,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {status?.gemini_model || "gemini-3.5-flash-lite"}
               </div>
             </div>
+          )}
+
+          {!collapsed && user && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-2 p-2.5 text-xs">
+              <div className="min-w-0">
+                <div className="truncate font-semibold">
+                  {user.name || "User"}
+                </div>
+                <div className="truncate text-[10px] text-muted">
+                  {user.email}
+                </div>
+              </div>
+              <button
+                onClick={signOut}
+                className="shrink-0 rounded-md p-1.5 text-muted hover:bg-rose-500/10 hover:text-rose-400"
+                title="Sign out"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {!collapsed && !user && authEnabled && (
+            <Link
+              href="/auth/sign-in"
+              className="block w-full rounded-lg border border-blue-500/30 bg-blue-500/10 py-1.5 text-center text-xs font-medium text-blue-400 hover:bg-blue-500/20"
+            >
+              Sign In
+            </Link>
           )}
 
           <button

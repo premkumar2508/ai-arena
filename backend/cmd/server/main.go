@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ai-arena/backend/internal/ai"
+	"ai-arena/backend/internal/auth"
 	"ai-arena/backend/internal/config"
 	"ai-arena/backend/internal/db"
 	"ai-arena/backend/internal/handlers"
@@ -37,7 +38,13 @@ func main() {
 
 	hub := ws.NewHub()
 	orch := orchestrator.New(database, provider, hub)
-	server := handlers.NewServer(cfg, database, provider, orch, hub)
+	verifier := auth.NewVerifier(cfg.NeonAuthJWKSURL, cfg.NeonAuthBaseURL)
+	if verifier.Enabled() {
+		log.Printf("Neon Auth JWT verification enabled (JWKS: %s)", cfg.NeonAuthJWKSURL)
+	} else {
+		log.Println("WARNING: NEON_AUTH_JWKS_URL is not set. Running without auth enforcement.")
+	}
+	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier)
 
 	httpServer := &http.Server{
 		Addr:         ":" + cfg.Port,

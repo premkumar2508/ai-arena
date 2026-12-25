@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ai-arena/backend/internal/ai"
+	"ai-arena/backend/internal/auth"
 	"ai-arena/backend/internal/config"
 	"ai-arena/backend/internal/db"
 	"ai-arena/backend/internal/models"
@@ -24,16 +25,18 @@ type Server struct {
 	provider ai.Provider
 	orch     *orchestrator.Orchestrator
 	hub      *ws.Hub
+	verifier *auth.Verifier
 	upgrader websocket.Upgrader
 }
 
-func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub) *Server {
+func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub, verifier *auth.Verifier) *Server {
 	return &Server{
 		cfg:      cfg,
 		db:       database,
 		provider: provider,
 		orch:     orch,
 		hub:      hub,
+		verifier: verifier,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -46,31 +49,81 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
-	mux.HandleFunc("POST /api/provider/validate", s.handleValidateProvider)
-	mux.HandleFunc("POST /api/tts", s.handleTTS)
+	mux.HandleFunc("GET /api/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/provider/validate", s.requireAuth(s.handleValidateProvider))
+	mux.HandleFunc("POST /api/tts", s.requireAuth(s.handleTTS))
 
-	mux.HandleFunc("GET /api/dashboard/stats", s.handleDashboardStats)
-	mux.HandleFunc("GET /api/analytics", s.handleAnalytics)
+	mux.HandleFunc("GET /api/dashboard/stats", s.requireAuth(s.handleDashboardStats))
+	mux.HandleFunc("GET /api/analytics", s.requireAuth(s.handleAnalytics))
 
-	mux.HandleFunc("GET /api/agents", s.handleListAgents)
-	mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
-	mux.HandleFunc("PUT /api/agents/{id}", s.handleUpdateAgent)
-	mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
+	mux.HandleFunc("GET /api/agents", s.requireAuth(s.handleListAgents))
+	mux.HandleFunc("POST /api/agents", s.requireAuth(s.handleCreateAgent))
+	mux.HandleFunc("PUT /api/agents/{id}", s.requireAuth(s.handleUpdateAgent))
+	mux.HandleFunc("DELETE /api/agents/{id}", s.requireAuth(s.handleDeleteAgent))
 
-	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
-	mux.HandleFunc("POST /api/conversations", s.handleCreateConversation)
-	mux.HandleFunc("GET /api/conversations/{id}", s.handleGetConversation)
-	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
-	mux.HandleFunc("POST /api/conversations/{id}/start", s.handleStartConversation)
-	mux.HandleFunc("POST /api/conversations/{id}/pause", s.handlePauseConversation)
-	mux.HandleFunc("POST /api/conversations/{id}/resume", s.handleStartConversation)
-	mux.HandleFunc("POST /api/conversations/{id}/stop", s.handleStopConversation)
-	mux.HandleFunc("POST /api/conversations/{id}/intervene", s.handleIntervene)
-	mux.HandleFunc("GET /api/conversations/{id}/export", s.handleExportMarkdown)
+	mux.HandleFunc("GET /api/conversations", s.requireAuth(s.handleListConversations))
+	mux.HandleFunc("POST /api/conversations", s.requireAuth(s.handleCreateConversation))
+	mux.HandleFunc("GET /api/conversations/{id}", s.requireAuth(s.handleGetConversation))
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.requireAuth(s.handleDeleteConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/start", s.requireAuth(s.handleStartConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/pause", s.requireAuth(s.handlePauseConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/resume", s.requireAuth(s.handleStartConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/stop", s.requireAuth(s.handleStopConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/intervene", s.requireAuth(s.handleIntervene))
+	mux.HandleFunc("GET /api/conversations/{id}/export", s.requireAuth(s.handleExportMarkdown))
 
 	mux.HandleFunc("GET /ws", s.handleWebSocket)
 
 	return s.withCORS(mux)
+}
+
+func (s *Server) authEnabled() bool {
+	return s.verifier != nil && s.verifier.Enabled()
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authEnabled() {
+			next(w, r)
+			return
+		}
+		token := auth.ExtractBearerOrQuery(r)
+		if token == "" {
+			writeError(w, http.StatusUnauthorized, "Authentication required. Please sign in.")
+			return
+		}
+		user, err := s.verifier.VerifyToken(r.Context(), token)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "Invalid or expired session token.")
+			return
+		}
+		next(w, r.WithContext(auth.WithUser(r.Context(), user)))
+	}
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_enabled": s.authEnabled(),
+		"user":         u,
+	})
+}
+
+func (s *Server) userIDPtr(r *http.Request) *string {
+	u := auth.UserFromContext(r.Context())
+	if u == nil || u.ID == "" {
+		return nil
+	}
+	return &u.ID
+}
+
+func (s *Server) ownsConversation(ctx context.Context, convID string, user *auth.User) bool {
+	if !s.authEnabled() || user == nil {
+		return true
+	}
+	var exists bool
+	_ = s.db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1 AND user_id = $2)`, convID, user.ID).Scan(&exists)
+	return exists
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -112,6 +165,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"database_connected": dbOK,
 		"gemini_configured":  s.provider.IsConfigured(),
+		"auth_enabled":       s.authEnabled(),
 		"gemini_model":       s.provider.DefaultModel(),
 		"gemini_tts_model":   s.provider.DefaultTTSModel(),
 		"gemini_tts_models": []string{
@@ -162,15 +216,16 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	res, err := s.provider.SynthesizeSpeech(ctx, req.Text, req.Voice, req.Model)
+	uid := s.userIDPtr(r)
 	if err != nil {
 		var convPtr *string
 		if req.ConversationID != "" {
 			convPtr = &req.ConversationID
 		}
 		_, _ = s.db.Pool.Exec(context.Background(), `
-			INSERT INTO api_usage (conversation_id, provider, model, status, error_message)
-			VALUES ($1, 'gemini', $2, 'error', $3)
-		`, convPtr, s.provider.DefaultTTSModel(), err.Error())
+			INSERT INTO api_usage (user_id, conversation_id, provider, model, status, error_message)
+			VALUES ($1, $2, 'gemini', $3, 'error', $4)
+		`, uid, convPtr, s.provider.DefaultTTSModel(), err.Error())
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -180,9 +235,9 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		convPtr = &req.ConversationID
 	}
 	_, _ = s.db.Pool.Exec(context.Background(), `
-		INSERT INTO api_usage (conversation_id, provider, model, input_tokens, output_tokens, latency_ms, status)
-		VALUES ($1, 'gemini', $2, $3, $4, $5, 'ok')
-	`, convPtr, res.Model, res.InputTokens, res.OutputTokens, res.LatencyMs)
+		INSERT INTO api_usage (user_id, conversation_id, provider, model, input_tokens, output_tokens, latency_ms, status)
+		VALUES ($1, $2, 'gemini', $3, $4, $5, $6, 'ok')
+	`, uid, convPtr, res.Model, res.InputTokens, res.OutputTokens, res.LatencyMs)
 
 	mime := res.MimeType
 	if mime == "" {
@@ -226,36 +281,68 @@ func (s *Server) handleValidateProvider(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request) {
 	var stats models.DashboardStats
 	ctx := r.Context()
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
-		Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+	u := auth.UserFromContext(ctx)
+	if s.authEnabled() && u != nil {
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE user_id = $1`, u.ID).Scan(&stats.TotalConversations)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running' AND user_id = $1`, u.ID).Scan(&stats.RunningCount)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE is_preset = TRUE OR user_id = $1`, u.ID).Scan(&stats.ActiveAgents)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.user_id = $1`, u.ID).Scan(&stats.TotalMessages)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage WHERE user_id = $1`, u.ID).
+			Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+	} else {
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
+			Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+	}
 	writeJSON(w, http.StatusOK, stats)
 }
 
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	u := auth.UserFromContext(ctx)
 	var stats models.DashboardStats
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
-	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
-		Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
-
-	rows, err := s.db.Pool.Query(ctx, `
-		SELECT id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message, created_at
-		FROM api_usage ORDER BY created_at DESC LIMIT 50
-	`)
 	recent := []models.APIUsage{}
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var u models.APIUsage
-			if err := rows.Scan(&u.ID, &u.ConversationID, &u.AgentID, &u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens, &u.LatencyMs, &u.Status, &u.ErrorMessage, &u.CreatedAt); err == nil {
-				recent = append(recent, u)
+	if s.authEnabled() && u != nil {
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE user_id = $1`, u.ID).Scan(&stats.TotalConversations)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running' AND user_id = $1`, u.ID).Scan(&stats.RunningCount)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE is_preset = TRUE OR user_id = $1`, u.ID).Scan(&stats.ActiveAgents)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.user_id = $1`, u.ID).Scan(&stats.TotalMessages)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage WHERE user_id = $1`, u.ID).
+			Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+		rows, err := s.db.Pool.Query(ctx, `
+			SELECT id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message, created_at
+			FROM api_usage WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50
+		`, u.ID)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var item models.APIUsage
+				if err := rows.Scan(&item.ID, &item.ConversationID, &item.AgentID, &item.Provider, &item.Model, &item.InputTokens, &item.OutputTokens, &item.LatencyMs, &item.Status, &item.ErrorMessage, &item.CreatedAt); err == nil {
+					recent = append(recent, item)
+				}
+			}
+		}
+	} else {
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
+		_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
+			Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+		rows, err := s.db.Pool.Query(ctx, `
+			SELECT id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message, created_at
+			FROM api_usage ORDER BY created_at DESC LIMIT 50
+		`)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var item models.APIUsage
+				if err := rows.Scan(&item.ID, &item.ConversationID, &item.AgentID, &item.Provider, &item.Model, &item.InputTokens, &item.OutputTokens, &item.LatencyMs, &item.Status, &item.ErrorMessage, &item.CreatedAt); err == nil {
+					recent = append(recent, item)
+				}
 			}
 		}
 	}
@@ -268,10 +355,18 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Pool.Query(r.Context(), `
-		SELECT id, name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset, created_at, updated_at
-		FROM agents ORDER BY is_preset DESC, created_at ASC
-	`)
+	u := auth.UserFromContext(r.Context())
+	query := `
+		SELECT id, user_id, name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset, created_at, updated_at
+		FROM agents`
+	var args []any
+	if s.authEnabled() && u != nil {
+		query += ` WHERE is_preset = TRUE OR user_id = $1`
+		args = append(args, u.ID)
+	}
+	query += ` ORDER BY is_preset DESC, created_at ASC`
+
+	rows, err := s.db.Pool.Query(r.Context(), query, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -282,7 +377,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var a models.Agent
 		if err := rows.Scan(
-			&a.ID, &a.Name, &a.Role, &a.Avatar, &a.AccentColor, &a.Provider, &a.Model,
+			&a.ID, &a.UserID, &a.Name, &a.Role, &a.Avatar, &a.AccentColor, &a.Provider, &a.Model,
 			&a.Personality, &a.SystemInstructions, &a.ResponseStyle, &a.Temperature, &a.MaxTokens, &a.IsPreset, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -324,11 +419,13 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		req.MaxTokens = 1024
 	}
 
+	uid := s.userIDPtr(r)
+	req.UserID = uid
 	err := s.db.Pool.QueryRow(r.Context(), `
-		INSERT INTO agents (name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,FALSE)
+		INSERT INTO agents (user_id, name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,FALSE)
 		RETURNING id, created_at, updated_at
-	`, req.Name, req.Role, req.Avatar, req.AccentColor, req.Provider, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens).
+	`, uid, req.Name, req.Role, req.Avatar, req.AccentColor, req.Provider, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens).
 		Scan(&req.ID, &req.CreatedAt, &req.UpdatedAt)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -344,11 +441,21 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	_, err := s.db.Pool.Exec(r.Context(), `
-		UPDATE agents
-		SET name=$1, role=$2, accent_color=$3, model=$4, personality=$5, system_instructions=$6, response_style=$7, temperature=$8, max_tokens=$9, updated_at=NOW()
-		WHERE id=$10
-	`, req.Name, req.Role, req.AccentColor, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens, id)
+	u := auth.UserFromContext(r.Context())
+	var err error
+	if s.authEnabled() && u != nil {
+		_, err = s.db.Pool.Exec(r.Context(), `
+			UPDATE agents
+			SET name=$1, role=$2, accent_color=$3, model=$4, personality=$5, system_instructions=$6, response_style=$7, temperature=$8, max_tokens=$9, updated_at=NOW()
+			WHERE id=$10 AND (user_id=$11 OR is_preset=TRUE)
+		`, req.Name, req.Role, req.AccentColor, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens, id, u.ID)
+	} else {
+		_, err = s.db.Pool.Exec(r.Context(), `
+			UPDATE agents
+			SET name=$1, role=$2, accent_color=$3, model=$4, personality=$5, system_instructions=$6, response_style=$7, temperature=$8, max_tokens=$9, updated_at=NOW()
+			WHERE id=$10
+		`, req.Name, req.Role, req.AccentColor, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens, id)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -359,7 +466,13 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_, err := s.db.Pool.Exec(r.Context(), `DELETE FROM agents WHERE id = $1`, id)
+	u := auth.UserFromContext(r.Context())
+	var err error
+	if s.authEnabled() && u != nil {
+		_, err = s.db.Pool.Exec(r.Context(), `DELETE FROM agents WHERE id = $1 AND user_id = $2 AND is_preset = FALSE`, id, u.ID)
+	} else {
+		_, err = s.db.Pool.Exec(r.Context(), `DELETE FROM agents WHERE id = $1`, id)
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "Cannot delete an agent that is used in an existing conversation.")
 		return
@@ -369,6 +482,7 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	u := auth.UserFromContext(r.Context())
 	query := `
 		SELECT c.id, c.title, c.topic, c.mode, c.status, c.agent_a_id, c.agent_b_id, c.current_round, c.max_rounds, c.current_turn, c.summary, c.error_message, c.created_at, c.updated_at,
 		       a.name, a.role, a.accent_color, a.model,
@@ -381,10 +495,18 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		JOIN agents a ON a.id = c.agent_a_id
 		JOIN agents b ON b.id = c.agent_b_id
 	`
+	var conditions []string
 	var args []any
+	if s.authEnabled() && u != nil {
+		args = append(args, u.ID)
+		conditions = append(conditions, fmt.Sprintf("c.user_id = $%d", len(args)))
+	}
 	if statusFilter != "" && statusFilter != "all" {
-		query += ` WHERE c.status = $1`
 		args = append(args, statusFilter)
+		conditions = append(conditions, fmt.Sprintf("c.status = $%d", len(args)))
+	}
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	query += ` ORDER BY c.updated_at DESC`
 
@@ -466,12 +588,13 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		req.MaxRequests = 30
 	}
 
+	uid := s.userIDPtr(r)
 	var id string
 	err := s.db.Pool.QueryRow(r.Context(), `
-		INSERT INTO conversations (title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn)
-		VALUES ($1, $2, $3, 'idle', $4, $5, 0, $6, 'A')
+		INSERT INTO conversations (user_id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn)
+		VALUES ($1, $2, $3, $4, 'idle', $5, $6, 0, $7, 'A')
 		RETURNING id
-	`, req.Title, req.Topic, req.Mode, req.AgentAID, req.AgentBID, req.MaxRounds).Scan(&id)
+	`, uid, req.Title, req.Topic, req.Mode, req.AgentAID, req.AgentBID, req.MaxRounds).Scan(&id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -492,6 +615,10 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx := r.Context()
+	if !s.ownsConversation(ctx, id, auth.UserFromContext(ctx)) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	var c models.Conversation
 	err := s.db.Pool.QueryRow(ctx, `
 		SELECT id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn, summary, error_message, created_at, updated_at
@@ -555,6 +682,10 @@ func (s *Server) fetchAgent(ctx context.Context, id string) *models.Agent {
 
 func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	_ = s.orch.Stop(id)
 	_, err := s.db.Pool.Exec(r.Context(), `DELETE FROM conversations WHERE id = $1`, id)
 	if err != nil {
@@ -566,6 +697,10 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleStartConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	if !s.provider.IsConfigured() {
 		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured. Set it in backend/.env and restart the backend.")
 		return
@@ -579,6 +714,10 @@ func (s *Server) handleStartConversation(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handlePauseConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	if err := s.orch.Pause(id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -588,6 +727,10 @@ func (s *Server) handlePauseConversation(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleStopConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	if err := s.orch.Stop(id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -597,6 +740,10 @@ func (s *Server) handleStopConversation(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleIntervene(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	var req struct {
 		Content string `json:"content"`
 		Target  string `json:"target"` // "both", "agent_a", "agent_b"
@@ -648,6 +795,10 @@ func (s *Server) handleIntervene(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.ownsConversation(r.Context(), id, auth.UserFromContext(r.Context())) {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
 	var title, topic, mode, status, summary string
 	if err := s.db.Pool.QueryRow(r.Context(), `SELECT title, topic, mode, status, summary FROM conversations WHERE id = $1`, id).
 		Scan(&title, &topic, &mode, &status, &summary); err != nil {
@@ -683,6 +834,18 @@ func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	convID := r.URL.Query().Get("conversation_id")
+	if s.authEnabled() {
+		token := auth.ExtractBearerOrQuery(r)
+		user, err := s.verifier.VerifyToken(r.Context(), token)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "Unauthorized WebSocket connection")
+			return
+		}
+		if convID != "" && !s.ownsConversation(r.Context(), convID, user) {
+			writeError(w, http.StatusForbidden, "Forbidden")
+			return
+		}
+	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return

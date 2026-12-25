@@ -10,10 +10,12 @@ import (
 type Config struct {
 	Port         string
 	DatabaseURL  string
-	GeminiAPIKey   string
-	GeminiModel    string
-	GeminiTTSModel string
-	CORSOrigin     string
+	GeminiAPIKey    string
+	GeminiModel     string
+	GeminiTTSModel  string
+	NeonAuthBaseURL string
+	NeonAuthJWKSURL string
+	CORSOrigin      string
 }
 
 func Load() *Config {
@@ -21,10 +23,12 @@ func Load() *Config {
 	return &Config{
 		Port:         getEnv("PORT", "8080"),
 		DatabaseURL:  getEnv("DATABASE_URL", "postgres://postgres:postgrespassword@localhost:5432/ai_arena?sslmode=disable"),
-		GeminiAPIKey:   strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:    getEnv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-		GeminiTTSModel: getEnv("GEMINI_TTS_MODEL", "gemini-4-live"),
-		CORSOrigin:     getEnv("CORS_ORIGIN", "http://localhost:3000"),
+		GeminiAPIKey:    strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:     getEnv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+		GeminiTTSModel:  getEnv("GEMINI_TTS_MODEL", "gemini-4-live"),
+		NeonAuthBaseURL: strings.TrimSpace(os.Getenv("NEON_AUTH_BASE_URL")),
+		NeonAuthJWKSURL: strings.TrimSpace(os.Getenv("NEON_AUTH_JWKS_URL")),
+		CORSOrigin:      getEnv("CORS_ORIGIN", "http://localhost:3000"),
 	}
 }
 

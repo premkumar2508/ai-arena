@@ -4,6 +4,7 @@ import "time"
 
 type Agent struct {
 	ID                 string    `json:"id"`
+	UserID             *string   `json:"user_id,omitempty"`
 	Name               string    `json:"name"`
 	Role               string    `json:"role"`
 	Avatar             string    `json:"avatar"`
