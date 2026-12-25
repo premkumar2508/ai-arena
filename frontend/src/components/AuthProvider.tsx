@@ -2,13 +2,14 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
-import { Clock, Loader2, LogOut, RefreshCw, ShieldX } from "lucide-react";
+import { Clock, LogOut, RefreshCw, ShieldX } from "lucide-react";
 import { api } from "@/lib/api";
 import {
   getSession,
   signOutUser,
   type AuthUser,
 } from "@/lib/auth";
+import { AppSkeleton } from "@/components/AppSkeleton";
 
 type ApprovalStatus = "approved" | "pending" | "rejected";
 
@@ -71,11 +72,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Redirect unauthenticated users to sign-in when auth is enabled
   useEffect(() => {
     if (!loading && authEnabled && !user && !isAuthPage) {
       router.replace("/auth/sign-in");
     }
   }, [loading, authEnabled, user, isAuthPage, router]);
+
+  // Auto-poll approval status every 5s while pending so users never need to click manually
+  useEffect(() => {
+    if (
+      loading ||
+      !authEnabled ||
+      !user ||
+      isAuthPage ||
+      approvalStatus !== "pending"
+    ) {
+      return;
+    }
+    const interval = setInterval(async () => {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const me = await api.getMe();
+        if (me?.approval_status && me.approval_status !== "pending") {
+          setApprovalStatus(me.approval_status);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [loading, authEnabled, user, isAuthPage, approvalStatus]);
 
   const signOut = async () => {
     await signOutUser();
@@ -84,13 +111,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.replace("/auth/sign-in");
   };
 
-  if (loading && !isAuthPage) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-bg text-sm text-muted">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" /> Loading AI
-        Arena...
-      </div>
-    );
+  // Block rendering inner pages while loading OR while redirecting to sign-in (eliminates split-second flash!)
+  if (!isAuthPage && (loading || (authEnabled && !user))) {
+    return <AppSkeleton />;
   }
 
   if (
@@ -119,7 +142,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             {isRejected ? (
               <ShieldX className="h-6 w-6" />
             ) : (
-              <Clock className="h-6 w-6" />
+              <Clock className="h-6 w-6 animate-pulse" />
             )}
           </div>
           <h1 className="text-xl font-bold">
@@ -128,7 +151,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           <p className="mt-2 text-xs leading-relaxed text-muted">
             {isRejected
               ? `Your account (${user.email}) was declined access by the administrator.`
-              : `Thanks for signing up, ${user.name || user.email}! An approval email has been sent to the administrator. Once approved, click below to enter AI ARENA.`}
+              : `Thanks for signing up, ${user.name || user.email}! An approval email has been sent to the administrator. This page updates automatically every 5 seconds once approved or rejected.`}
           </p>
 
           <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
@@ -144,7 +167,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${checkingApproval ? "animate-spin" : ""}`}
                 />
-                Check Approval Status
+                Check Now
               </button>
             )}
             <button

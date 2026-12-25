@@ -15,12 +15,14 @@ import (
 )
 
 type ProviderResolver func(ctx context.Context, userID string) ai.Provider
+type QuotaAlertFunc func(userID, model, reason string)
 
 type Orchestrator struct {
-	database *db.Database
-	provider ai.Provider
-	resolve  ProviderResolver
-	hub      *ws.Hub
+	database   *db.Database
+	provider   ai.Provider
+	resolve    ProviderResolver
+	quotaAlert QuotaAlertFunc
+	hub        *ws.Hub
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -37,6 +39,19 @@ func New(database *db.Database, provider ai.Provider, hub *ws.Hub) *Orchestrator
 
 func (o *Orchestrator) SetProviderResolver(fn ProviderResolver) {
 	o.resolve = fn
+}
+
+func (o *Orchestrator) SetQuotaAlertHandler(fn QuotaAlertFunc) {
+	o.quotaAlert = fn
+}
+
+func (o *Orchestrator) notifyQuota(convID, model, reason string) {
+	if o.quotaAlert == nil {
+		return
+	}
+	var uid string
+	_ = o.database.Pool.QueryRow(context.Background(), `SELECT COALESCE(user_id, '') FROM conversations WHERE id = $1`, convID).Scan(&uid)
+	go o.quotaAlert(uid, model, reason)
 }
 
 func (o *Orchestrator) providerForConversation(ctx context.Context, convID string) ai.Provider {
@@ -331,6 +346,7 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 			}
 			o.recordUsage(convID, activeAgent.ID, activeAgent.Model, 0, 0, 0, status, errStr)
 			if status == "rate_limited" {
+				o.notifyQuota(convID, activeAgent.Model, errStr)
 				o.pauseWithError(convID, "Gemini API rate limit or quota exceeded. Conversation paused; you can resume later.")
 			} else {
 				o.pauseWithError(convID, errStr)
@@ -354,6 +370,7 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 		}
 
 		o.recordUsage(convID, activeAgent.ID, resp.Model, resp.InputTokens, resp.OutputTokens, resp.LatencyMs, "ok", "")
+		o.notifyQuota(convID, resp.Model, "")
 
 		_, _ = o.database.Pool.Exec(context.Background(), `
 			UPDATE conversations SET current_round = $1, current_turn = $2, updated_at = NOW() WHERE id = $3

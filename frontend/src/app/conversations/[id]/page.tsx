@@ -64,6 +64,8 @@ export default function LiveConversationRoomPage() {
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const [showScrollLatest, setShowScrollLatest] = useState(false);
   const speechQueueRef = useRef<Message[]>([]);
   const speakingRef = useRef(false);
   const autoVoiceRef = useRef(autoVoice);
@@ -335,9 +337,35 @@ export default function LiveConversationRoomPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  // Track whether user is near the bottom so we never hijack scrolling when they scroll up
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const onScroll = () => {
+      const distanceFromBottom =
+        document.documentElement.scrollHeight -
+        window.innerHeight -
+        window.scrollY;
+      const near = distanceFromBottom < 180;
+      isNearBottomRef.current = near;
+      if (near) setShowScrollLatest(false);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    } else if (messages.length > 0) {
+      setShowScrollLatest(true);
+    }
   }, [messages.length, thinking]);
+
+  const scrollToLatest = () => {
+    isNearBottomRef.current = true;
+    setShowScrollLatest(false);
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
 
   const handleAction = async (action: "start" | "pause" | "resume" | "stop") => {
     setError(null);
@@ -592,6 +620,18 @@ export default function LiveConversationRoomPage() {
 
           <div ref={bottomRef} />
         </div>
+
+        {/* Floating Jump-to-Latest Button when user has scrolled up */}
+        {showScrollLatest && (
+          <div className="sticky bottom-32 z-20 flex justify-center pointer-events-none">
+            <button
+              onClick={scrollToLatest}
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-blue-500/40 bg-blue-600/95 px-4 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur hover:bg-blue-500"
+            >
+              ↓ New messages
+            </button>
+          </div>
+        )}
 
         {/* Human Intervention Bar */}
         <div className="sticky bottom-4 rounded-2xl border border-border bg-surface/95 p-3 shadow-xl backdrop-blur">

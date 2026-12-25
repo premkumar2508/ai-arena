@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/smtp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,7 +24,9 @@ type EmailConfig struct {
 }
 
 type Notifier struct {
-	cfg EmailConfig
+	cfg           EmailConfig
+	mu            sync.Mutex
+	alertCooldown map[string]time.Time
 }
 
 func NewNotifier(cfg EmailConfig) *Notifier {
@@ -36,7 +39,10 @@ func NewNotifier(cfg EmailConfig) *Notifier {
 	if cfg.ResendFrom == "" {
 		cfg.ResendFrom = "AI ARENA <onboarding@resend.dev>"
 	}
-	return &Notifier{cfg: cfg}
+	return &Notifier{
+		cfg:           cfg,
+		alertCooldown: make(map[string]time.Time),
+	}
 }
 
 func (n *Notifier) Enabled() bool {
@@ -132,4 +138,128 @@ func (n *Notifier) sendViaSMTP(subject, body string) error {
 	}, "\r\n")
 
 	return smtp.SendMail(addr, auth, n.cfg.SMTPUser, []string{n.cfg.NotifyTo}, []byte(msg))
+}
+
+type UserModelUsageRow struct {
+	UserLabel    string
+	Model        string
+	Requests     int
+	InputTokens  int
+	OutputTokens int
+	DailyLimit   int
+	PercentUsed  float64
+	Remaining    int
+}
+
+func (n *Notifier) SendDailyUsageReport(ctx context.Context, dateLabel string, rows []UserModelUsageRow) error {
+	if !n.Enabled() {
+		log.Printf("daily usage email skipped (no RESEND_API_KEY or SMTP configured)")
+		return nil
+	}
+
+	subject := fmt.Sprintf("AI ARENA: Daily Usage Report — %s", dateLabel)
+	var text strings.Builder
+	fmt.Fprintf(&text, "AI ARENA Daily Usage Report (%s)\n\n", dateLabel)
+
+	var htmlRows strings.Builder
+	if len(rows) == 0 {
+		text.WriteString("No API requests were recorded today.\n")
+		htmlRows.WriteString(`<tr><td colspan="5" style="padding:14px;text-align:center;color:#94a3b8;">No API requests recorded today.</td></tr>`)
+	} else {
+		for _, r := range rows {
+			totalTok := r.InputTokens + r.OutputTokens
+			fmt.Fprintf(&text, "- %s | %s | %d/%d req (%.1f%% used, %d left) | %d tokens\n",
+				r.UserLabel, r.Model, r.Requests, r.DailyLimit, r.PercentUsed, r.Remaining, totalTok)
+			barColor := "#3b82f6"
+			if r.PercentUsed >= 85 {
+				barColor = "#ef4444"
+			} else if r.PercentUsed >= 60 {
+				barColor = "#f59e0b"
+			}
+			barWidth := r.PercentUsed
+			if barWidth > 100 {
+				barWidth = 100
+			}
+			fmt.Fprintf(&htmlRows, `
+<tr style="border-bottom:1px solid #1e293b;font-size:12px;">
+  <td style="padding:10px 8px;color:#f1f5f9;">%s</td>
+  <td style="padding:10px 8px;color:#93c5fd;">%s</td>
+  <td style="padding:10px 8px;color:#cbd5e1;text-align:right;">%d / %d</td>
+  <td style="padding:10px 8px;min-width:110px;">
+    <div style="font-size:11px;color:#e2e8f0;margin-bottom:4px;">%.1f%% used · %d left</div>
+    <div style="height:6px;background:#1e293b;border-radius:99px;overflow:hidden;">
+      <div style="height:6px;width:%.1f%%;background:%s;"></div>
+    </div>
+  </td>
+  <td style="padding:10px 8px;color:#c4b5fd;text-align:right;">%d tok</td>
+</tr>`, r.UserLabel, r.Model, r.Requests, r.DailyLimit, r.PercentUsed, r.Remaining, barWidth, barColor, totalTok)
+		}
+	}
+
+	htmlBody := fmt.Sprintf(`
+<div style="font-family:Inter,Arial,sans-serif;max-width:680px;margin:0 auto;background:#0f1420;color:#f1f5f9;padding:24px;border-radius:16px;border:1px solid #1e293b;">
+  <h2 style="margin:0 0 6px;color:#ffffff;font-size:19px;">AI ARENA — Daily Usage Report</h2>
+  <p style="margin:0 0 18px;color:#94a3b8;font-size:13px;">Summary for <strong>%s</strong> (UTC). Percentages reflect your configured <code>DAILY_REQUEST_LIMIT</code> budget per user/model.</p>
+  <table style="width:100%%;border-collapse:collapse;background:#151c2c;border-radius:10px;overflow:hidden;">
+    <thead>
+      <tr style="background:#0b1020;color:#94a3b8;font-size:11px;text-align:left;">
+        <th style="padding:10px 8px;">User</th>
+        <th style="padding:10px 8px;">Model</th>
+        <th style="padding:10px 8px;text-align:right;">Requests</th>
+        <th style="padding:10px 8px;">Budget Used / Remaining</th>
+        <th style="padding:10px 8px;text-align:right;">Tokens</th>
+      </tr>
+    </thead>
+    <tbody>%s</tbody>
+  </table>
+  <p style="margin:16px 0 0;color:#64748b;font-size:11px;">Adjust <code>DAILY_REQUEST_LIMIT</code> or <code>DAILY_REPORT_HOUR_UTC</code> anytime in Render Environment Variables.</p>
+</div>`, dateLabel, htmlRows.String())
+
+	if n.cfg.ResendAPIKey != "" {
+		return n.sendViaResend(ctx, subject, text.String(), htmlBody)
+	}
+	return n.sendViaSMTP(subject, text.String())
+}
+
+// SendQuotaExceededAlert sends an immediate alert email when a user hits a model's quota
+// or crosses DAILY_REQUEST_LIMIT, rate-limited to once per (user, model) per 30 minutes.
+func (n *Notifier) SendQuotaExceededAlert(ctx context.Context, userLabel, model, reason string, usedToday, dailyLimit int) error {
+	if !n.Enabled() {
+		return nil
+	}
+
+	key := strings.ToLower(userLabel + "::" + model)
+	n.mu.Lock()
+	if last, ok := n.alertCooldown[key]; ok && time.Since(last) < 30*time.Minute {
+		n.mu.Unlock()
+		return nil
+	}
+	n.alertCooldown[key] = time.Now()
+	n.mu.Unlock()
+
+	ts := time.Now().UTC().Format("2006-01-02 15:04:05 UTC")
+	subject := fmt.Sprintf("AI ARENA ALERT: Quota exceeded — %s on %s", userLabel, model)
+	textBody := fmt.Sprintf(
+		"Quota Exceeded Alert\n\nUser:   %s\nModel:  %s\nReason: %s\nUsed Today: %d / %d\nTime:   %s\n\n— AI ARENA",
+		userLabel, model, reason, usedToday, dailyLimit, ts,
+	)
+	htmlBody := fmt.Sprintf(`
+<div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;background:#0f1420;color:#f1f5f9;padding:26px;border-radius:16px;border:1px solid #7f1d1d;">
+  <div style="display:inline-block;padding:4px 12px;border-radius:999px;background:#ef444422;color:#f87171;font-size:11px;font-weight:600;margin-bottom:12px;">QUOTA ALERT</div>
+  <h2 style="margin:0 0 8px;color:#ffffff;font-size:19px;">Model Quota Exceeded</h2>
+  <p style="margin:0 0 18px;color:#94a3b8;font-size:13px;">A user hit a quota or daily limit on AI ARENA.</p>
+  <div style="background:#151c2c;padding:16px;border-radius:12px;font-size:13px;line-height:1.8;">
+    <div><strong style="color:#94a3b8;">User:</strong> %s</div>
+    <div><strong style="color:#94a3b8;">Model:</strong> <span style="color:#93c5fd;">%s</span></div>
+    <div><strong style="color:#94a3b8;">Used Today:</strong> %d / %d requests</div>
+    <div><strong style="color:#94a3b8;">Reason:</strong> <span style="color:#fca5a5;">%s</span></div>
+    <div><strong style="color:#94a3b8;">Time:</strong> %s</div>
+  </div>
+  <p style="margin:16px 0 0;color:#64748b;font-size:11px;">Duplicate alerts for the same user &amp; model are paused for 30 minutes to prevent inbox spam.</p>
+</div>`, userLabel, model, usedToday, dailyLimit, reason, ts)
+
+	if n.cfg.ResendAPIKey != "" {
+		return n.sendViaResend(ctx, subject, textBody, htmlBody)
+	}
+	return n.sendViaSMTP(subject, textBody)
 }

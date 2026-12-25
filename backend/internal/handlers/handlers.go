@@ -81,6 +81,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
 	mux.HandleFunc("GET /api/admin/approve", s.handleAdminApprove)
+	mux.HandleFunc("POST /api/admin/send-daily-report", s.requireAuthOnly(s.handleSendDailyReport))
 	mux.HandleFunc("GET /api/me", s.requireAuthOnly(s.handleMe))
 	mux.HandleFunc("POST /api/auth/notify", s.requireAuthOnly(s.handleAuthNotify))
 	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
@@ -310,10 +311,21 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		if req.ConversationID != "" {
 			convPtr = &req.ConversationID
 		}
+		ttsModel := req.Model
+		if ttsModel == "" {
+			ttsModel = prov.DefaultTTSModel()
+		}
 		_, _ = s.db.Pool.Exec(context.Background(), `
 			INSERT INTO api_usage (user_id, conversation_id, provider, model, status, error_message)
 			VALUES ($1, $2, 'gemini', $3, 'error', $4)
-		`, uid, convPtr, prov.DefaultTTSModel(), err.Error())
+		`, uid, convPtr, ttsModel, err.Error())
+		if l := strings.ToLower(err.Error()); strings.Contains(l, "429") || strings.Contains(l, "quota") || strings.Contains(l, "rate limit") || strings.Contains(l, "resource_exhausted") {
+			uidStr := ""
+			if uid != nil {
+				uidStr = *uid
+			}
+			go s.AlertQuotaExceeded(uidStr, ttsModel, err.Error())
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -326,6 +338,9 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO api_usage (user_id, conversation_id, provider, model, input_tokens, output_tokens, latency_ms, status)
 		VALUES ($1, $2, 'gemini', $3, $4, $5, $6, 'ok')
 	`, uid, convPtr, res.Model, res.InputTokens, res.OutputTokens, res.LatencyMs)
+	if uid != nil {
+		go s.AlertQuotaExceeded(*uid, res.Model, "")
+	}
 
 	mime := res.MimeType
 	if mime == "" {
@@ -1180,5 +1195,173 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			break
 		}
+	}
+}
+
+func (s *Server) SendDailyUsageReportNow(ctx context.Context) error {
+	if s.notifier == nil || !s.notifier.Enabled() {
+		return nil
+	}
+	limit := s.cfg.DailyRequestLimit
+	if limit <= 0 {
+		limit = 500
+	}
+	nowUTC := time.Now().UTC()
+	dayStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT COALESCE(NULLIF(u.user_id, ''), 'anonymous'),
+		       u.model,
+		       COUNT(*)::int,
+		       COALESCE(SUM(u.input_tokens), 0)::int,
+		       COALESCE(SUM(u.output_tokens), 0)::int
+		FROM api_usage u
+		WHERE u.created_at >= $1
+		GROUP BY COALESCE(NULLIF(u.user_id, ''), 'anonymous'), u.model
+		ORDER BY COUNT(*) DESC
+	`, dayStart)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var report []notify.UserModelUsageRow
+	for rows.Next() {
+		var userID, model string
+		var reqs, inTok, outTok int
+		if err := rows.Scan(&userID, &model, &reqs, &inTok, &outTok); err != nil {
+			continue
+		}
+		label := userID
+		if userID != "anonymous" {
+			var email, name string
+			if err := s.db.Pool.QueryRow(ctx, `SELECT email, name FROM neon_auth."user" WHERE id = $1`, userID).Scan(&email, &name); err == nil && email != "" {
+				if name != "" {
+					label = fmt.Sprintf("%s (%s)", name, email)
+				} else {
+					label = email
+				}
+			}
+		}
+		pct := (float64(reqs) / float64(limit)) * 100
+		rem := limit - reqs
+		if rem < 0 {
+			rem = 0
+		}
+		report = append(report, notify.UserModelUsageRow{
+			UserLabel:    label,
+			Model:        model,
+			Requests:     reqs,
+			InputTokens:  inTok,
+			OutputTokens: outTok,
+			DailyLimit:   limit,
+			PercentUsed:  pct,
+			Remaining:    rem,
+		})
+	}
+
+	return s.notifier.SendDailyUsageReport(ctx, dayStart.Format("2006-01-02"), report)
+}
+
+func (s *Server) handleSendDailyReport(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if s.authEnabled() && (u == nil || !strings.EqualFold(u.Email, strings.TrimSpace(s.cfg.NotifyEmail))) {
+		writeError(w, http.StatusForbidden, "Admin only")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := s.SendDailyUsageReportNow(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sent":  s.notifier.Enabled(),
+		"to":    s.cfg.NotifyEmail,
+		"limit": s.cfg.DailyRequestLimit,
+	})
+}
+
+func (s *Server) StartDailyUsageReporter(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			fmt.Printf("daily reporter panic recovered: %v\n", rec)
+		}
+	}()
+	hour := s.cfg.DailyReportHourUTC
+	if hour < 0 || hour > 23 {
+		hour = 14
+	}
+	for {
+		now := time.Now().UTC()
+		next := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, time.UTC)
+		if !next.After(now) {
+			next = next.Add(24 * time.Hour)
+		}
+		wait := time.Until(next)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+			rCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := s.SendDailyUsageReportNow(rCtx); err != nil {
+				fmt.Printf("daily usage report error: %v\n", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// AlertQuotaExceeded emails the admin immediately if a user hits a Gemini 429/quota error
+// (reason != "") OR exceeds DAILY_REQUEST_LIMIT for that model today (reason == "").
+func (s *Server) AlertQuotaExceeded(userID, model, reason string) {
+	if s.notifier == nil || !s.notifier.Enabled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	nowUTC := time.Now().UTC()
+	dayStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	var usedToday int
+	if userID != "" {
+		_ = s.db.Pool.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM api_usage WHERE user_id = $1 AND model = $2 AND created_at >= $3
+		`, userID, model, dayStart).Scan(&usedToday)
+	} else {
+		_ = s.db.Pool.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM api_usage WHERE model = $1 AND created_at >= $2
+		`, model, dayStart).Scan(&usedToday)
+	}
+
+	limit := s.cfg.DailyRequestLimit
+	if limit <= 0 {
+		limit = 500
+	}
+
+	// If called after a successful request (empty reason), only alert when limit is reached/exceeded
+	if reason == "" {
+		if usedToday < limit {
+			return
+		}
+		reason = fmt.Sprintf("Daily request budget exceeded (%d / %d requests today)", usedToday, limit)
+	}
+
+	userLabel := "Unknown / Anonymous"
+	if userID != "" {
+		userLabel = userID
+		var email, name string
+		if err := s.db.Pool.QueryRow(ctx, `SELECT email, name FROM neon_auth."user" WHERE id = $1`, userID).Scan(&email, &name); err == nil && email != "" {
+			if name != "" {
+				userLabel = fmt.Sprintf("%s (%s)", name, email)
+			} else {
+				userLabel = email
+			}
+		}
+	}
+
+	if err := s.notifier.SendQuotaExceededAlert(ctx, userLabel, model, reason, usedToday, limit); err != nil {
+		fmt.Printf("quota alert email error: %v\n", err)
 	}
 }

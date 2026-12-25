@@ -65,6 +65,7 @@ func main() {
 
 	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier, cipher, notifier)
 	orch.SetProviderResolver(server.ResolveProviderForUser)
+	orch.SetQuotaAlertHandler(server.AlertQuotaExceeded)
 
 	handler := middleware.Recover(
 		middleware.SecurityHeaders(
@@ -85,6 +86,13 @@ func main() {
 		MaxHeaderBytes: 1 << 20,
 	}
 
+	reportCtx, reportCancel := context.WithCancel(context.Background())
+	defer reportCancel()
+	if notifier.Enabled() {
+		go server.StartDailyUsageReporter(reportCtx)
+		log.Printf("Daily usage report scheduled at %02d:00 UTC -> %s (limit %d req/day)", cfg.DailyReportHourUTC, cfg.NotifyEmail, cfg.DailyRequestLimit)
+	}
+
 	go func() {
 		log.Printf("AI ARENA backend listening on http://localhost:%s", cfg.Port)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -95,6 +103,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
+	reportCancel()
 
 	log.Println("Shutting down backend...")
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
