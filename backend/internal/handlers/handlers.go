@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -78,8 +80,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
-	mux.HandleFunc("GET /api/me", s.requireAuth(s.handleMe))
-	mux.HandleFunc("POST /api/auth/notify", s.requireAuth(s.handleAuthNotify))
+	mux.HandleFunc("GET /api/admin/approve", s.handleAdminApprove)
+	mux.HandleFunc("GET /api/me", s.requireAuthOnly(s.handleMe))
+	mux.HandleFunc("POST /api/auth/notify", s.requireAuthOnly(s.handleAuthNotify))
 	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/settings/api-key", s.requireAuth(s.handleSaveAPIKey))
 	mux.HandleFunc("DELETE /api/settings/api-key", s.requireAuth(s.handleDeleteAPIKey))
@@ -114,7 +117,25 @@ func (s *Server) authEnabled() bool {
 	return s.verifier != nil && s.verifier.Enabled()
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) getUserApprovalStatus(ctx context.Context, email string) string {
+	if email == "" {
+		return "pending"
+	}
+	if strings.EqualFold(email, strings.TrimSpace(s.cfg.NotifyEmail)) {
+		return "approved"
+	}
+	var status string
+	err := s.db.Pool.QueryRow(ctx, `SELECT approval_status FROM users WHERE LOWER(email) = LOWER($1)`, email).Scan(&status)
+	if err != nil {
+		return "pending"
+	}
+	if status == "" {
+		return "pending"
+	}
+	return status
+}
+
+func (s *Server) requireAuthOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.authEnabled() {
 			next(w, r)
@@ -134,11 +155,40 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuthOnly(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authEnabled() {
+			next(w, r)
+			return
+		}
+		u := auth.UserFromContext(r.Context())
+		if u == nil {
+			writeError(w, http.StatusUnauthorized, "Authentication required.")
+			return
+		}
+		status := s.getUserApprovalStatus(r.Context(), u.Email)
+		if status == "rejected" {
+			writeError(w, http.StatusForbidden, "Your access request was declined by the administrator.")
+			return
+		}
+		if status != "approved" {
+			writeError(w, http.StatusForbidden, "Your account is waiting for admin approval.")
+			return
+		}
+		next(w, r)
+	})
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
+	approval := "approved"
+	if s.authEnabled() && u != nil {
+		approval = s.getUserApprovalStatus(r.Context(), u.Email)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_enabled": s.authEnabled(),
-		"user":         u,
+		"auth_enabled":    s.authEnabled(),
+		"user":            u,
+		"approval_status": approval,
 	})
 }
 
@@ -401,6 +451,24 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func generateApprovalToken() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func requestBaseURL(r *http.Request) string {
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if proto == "" {
+		if r.TLS != nil {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	return proto + "://" + r.Host
+}
+
 func (s *Server) handleAuthNotify(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	if u == nil || u.Email == "" {
@@ -416,24 +484,97 @@ func (s *Server) handleAuthNotify(w http.ResponseWriter, r *http.Request) {
 		event = "signed up"
 	}
 
-	// Track known users in `users` table so we always notify once for truly new users
+	isAdmin := strings.EqualFold(u.Email, strings.TrimSpace(s.cfg.NotifyEmail))
+	initialStatus := "pending"
+	if isAdmin {
+		initialStatus = "approved"
+	}
+	token := generateApprovalToken()
+
 	tag, err := s.db.Pool.Exec(r.Context(), `
-		INSERT INTO users (email, name) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING
-	`, u.Email, u.Name)
+		INSERT INTO users (email, name, approval_status, approval_token)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (email) DO NOTHING
+	`, u.Email, u.Name, initialStatus, token)
 	isNew := err == nil && tag.RowsAffected() > 0
 
-	if isNew || event == "signed up" {
-		go func(name, email, ev string) {
+	var currentStatus, storedToken string
+	_ = s.db.Pool.QueryRow(r.Context(), `
+		SELECT approval_status, approval_token FROM users WHERE LOWER(email) = LOWER($1)
+	`, u.Email).Scan(&currentStatus, &storedToken)
+
+	if storedToken == "" && !isAdmin {
+		storedToken = token
+		_, _ = s.db.Pool.Exec(r.Context(), `UPDATE users SET approval_token = $1 WHERE LOWER(email) = LOWER($2)`, storedToken, u.Email)
+	}
+
+	if !isAdmin && (isNew || (currentStatus == "pending" && event == "signed up")) {
+		base := requestBaseURL(r)
+		approveURL := fmt.Sprintf("%s/api/admin/approve?token=%s&action=approve", base, storedToken)
+		rejectURL := fmt.Sprintf("%s/api/admin/approve?token=%s&action=reject", base, storedToken)
+		go func(name, email, ev, aURL, rURL string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if err := s.notifier.SendNewUserAlert(ctx, name, email, ev); err != nil {
+			if err := s.notifier.SendNewUserAlert(ctx, name, email, ev, aURL, rURL); err != nil {
 				fmt.Printf("new user email alert error: %v\n", err)
 			}
-		}(u.Name, u.Email, event)
-		writeJSON(w, http.StatusOK, map[string]any{"sent": s.notifier.Enabled(), "is_new": isNew})
+		}(u.Name, u.Email, event, approveURL, rejectURL)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sent":            s.notifier.Enabled(),
+			"is_new":          isNew,
+			"approval_status": currentStatus,
+		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sent": false, "is_new": false})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sent":            false,
+		"is_new":          isNew,
+		"approval_status": currentStatus,
+	})
+}
+
+func (s *Server) handleAdminApprove(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	action := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("action")))
+	if token == "" || (action != "approve" && action != "reject") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`<h2>Invalid approval link.</h2>`))
+		return
+	}
+	newStatus := "approved"
+	badgeColor := "#10b981"
+	heading := "Access Approved"
+	desc := "can now sign in and use AI ARENA."
+	if action == "reject" {
+		newStatus = "rejected"
+		badgeColor = "#ef4444"
+		heading = "Access Rejected"
+		desc = "has been denied access to AI ARENA."
+	}
+
+	var email, name string
+	err := s.db.Pool.QueryRow(r.Context(), `
+		UPDATE users SET approval_status = $1 WHERE approval_token = $2
+		RETURNING email, name
+	`, newStatus, token).Scan(&email, &name)
+	if err != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`<h2>Approval link expired or not found.</h2>`))
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	html := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><title>%s — AI ARENA</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#080b12;color:#f1f5f9;font-family:Inter,Arial,sans-serif;">
+  <div style="max-width:440px;padding:32px;background:#0f1420;border:1px solid rgba(148,163,184,0.2);border-radius:16px;text-align:center;">
+    <div style="display:inline-block;padding:6px 14px;border-radius:999px;background:%s22;color:%s;font-size:12px;font-weight:600;margin-bottom:16px;">%s</div>
+    <h1 style="margin:0 0 10px;font-size:22px;">%s</h1>
+    <p style="margin:0;color:#94a3b8;font-size:14px;line-height:1.6;"><strong>%s</strong> (%s) %s</p>
+  </div>
+</body></html>`, heading, badgeColor, badgeColor, strings.ToUpper(newStatus), heading, name, email, desc)
+	_, _ = w.Write([]byte(html))
 }
 
 func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request) {

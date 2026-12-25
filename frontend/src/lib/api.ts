@@ -39,6 +39,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => req<SystemStatus>("/api/status"),
+  getMe: () =>
+    req<{
+      auth_enabled: boolean;
+      user: { id: string; email: string; name?: string } | null;
+      approval_status: "approved" | "pending" | "rejected";
+    }>("/api/me"),
   listModels: () =>
     req<{
       models: Array<{

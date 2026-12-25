@@ -26,8 +26,8 @@ export default function SignInPage() {
         setError(res.error);
         return;
       }
+      await api.notifyAuthEvent("signed in");
       await refreshSession();
-      void api.notifyAuthEvent("signed in");
       router.replace("/");
     } finally {
       setLoading(false);

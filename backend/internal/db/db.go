@@ -66,6 +66,8 @@ func (d *Database) Migrate(ctx context.Context) error {
 			preferred_tts_model TEXT NOT NULL DEFAULT '',
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_token TEXT NOT NULL DEFAULT ''`,
 		`UPDATE agents SET model = 'gemini-3.5-flash-lite' WHERE model IN ('gemini-2.5-flash', 'gemini-2.0-flash')`,
 	}
 	for _, stmt := range alterStmts {

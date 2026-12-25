@@ -31,8 +31,8 @@ export default function SignUpPage() {
         setError(res.error);
         return;
       }
+      await api.notifyAuthEvent("signed up");
       await refreshSession();
-      void api.notifyAuthEvent("signed up");
       router.replace("/");
     } finally {
       setLoading(false);
