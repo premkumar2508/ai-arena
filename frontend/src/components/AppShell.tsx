@@ -18,7 +18,6 @@ import {
   Plus,
   Search,
   Settings,
-  Sparkles,
   Sun,
   X,
 } from "lucide-react";
@@ -81,9 +80,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Logo */}
         <div className="flex h-16 items-center justify-between border-b border-border px-4">
           <Link href="/" className="flex items-center gap-2.5 overflow-hidden">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-violet-600 shadow-lg shadow-blue-500/20">
-              <Sparkles className="h-5 w-5 text-white" />
-            </div>
+            <img
+              src="/prem-logo.jpg"
+              alt="PREM logo"
+              className="h-10 w-10 shrink-0 rounded-xl bg-white object-contain p-0.5 shadow-lg shadow-blue-500/10"
+            />
             {!collapsed && (
               <div className="leading-tight">
                 <div className="text-sm font-bold tracking-wider">AI ARENA</div>
@@ -254,6 +255,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         <main className="flex-1 p-4 lg:p-6">{children}</main>
+        <footer className="border-t border-border px-4 py-3 text-center text-[11px] text-muted lg:px-6">
+          © 2026 Premkumar. All rights reserved.
+        </footer>
       </div>
     </div>
   );

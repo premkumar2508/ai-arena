@@ -102,8 +102,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   ) {
     const isRejected = approvalStatus === "rejected";
     return (
-      <div className="flex min-h-screen items-center justify-center bg-bg px-4">
+      <div className="flex min-h-screen flex-col items-center justify-center bg-bg px-4 py-8">
         <div className="w-full max-w-md rounded-2xl border border-border bg-surface p-8 text-center shadow-2xl">
+          <img
+            src="/prem-logo.jpg"
+            alt="PREM logo"
+            className="mx-auto mb-4 h-16 w-auto rounded-2xl bg-white object-contain p-1.5 shadow-md"
+          />
           <div
             className={`mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl ${
               isRejected
@@ -150,6 +155,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         </div>
+        <footer className="mt-6 text-center text-[11px] text-muted">
+          © 2026 Premkumar. All rights reserved.
+        </footer>
       </div>
     );
   }

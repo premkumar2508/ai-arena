@@ -13,6 +13,7 @@ import {
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Square,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -72,6 +73,7 @@ function VoiceCallStudioInner() {
   const [muted, setMuted] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [speakingRole, setSpeakingRole] = useState<string | null>(null);
+  const [playbackPaused, setPlaybackPaused] = useState(false);
   const [loadingAudio, setLoadingAudio] = useState(false);
   const [captionMsg, setCaptionMsg] = useState<Message | null>(null);
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
@@ -251,6 +253,7 @@ function VoiceCallStudioInner() {
     queueRef.current = [];
     speakingRef.current = false;
     setSpeakingRole(null);
+    setPlaybackPaused(false);
     setLoadingAudio(false);
     if (audioRef.current) {
       audioRef.current.pause();
@@ -259,6 +262,25 @@ function VoiceCallStudioInner() {
     }
     if (isSpeechSupported()) {
       window.speechSynthesis.cancel();
+    }
+  };
+
+  const togglePausePlayback = () => {
+    if (!speakingRef.current) return;
+    if (playbackPaused) {
+      setPlaybackPaused(false);
+      if (audioRef.current) {
+        void audioRef.current.play();
+      } else if (isSpeechSupported()) {
+        window.speechSynthesis.resume();
+      }
+    } else {
+      setPlaybackPaused(true);
+      if (audioRef.current) {
+        audioRef.current.pause();
+      } else if (isSpeechSupported()) {
+        window.speechSynthesis.pause();
+      }
     }
   };
 
@@ -877,6 +899,33 @@ function VoiceCallStudioInner() {
             >
               <RotateCcw className="h-4 w-4" /> Replay Call
             </button>
+          )}
+
+          {(speakingRole || loadingAudio || playbackPaused) && (
+            <>
+              <button
+                onClick={togglePausePlayback}
+                className="inline-flex h-12 items-center gap-2 rounded-full bg-amber-500/90 px-5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                title={playbackPaused ? "Resume voice playback" : "Pause voice playback"}
+              >
+                {playbackPaused ? (
+                  <>
+                    <Play className="h-4 w-4" /> Resume Voice
+                  </>
+                ) : (
+                  <>
+                    <Pause className="h-4 w-4" /> Pause Voice
+                  </>
+                )}
+              </button>
+              <button
+                onClick={stopSpeech}
+                className="inline-flex h-12 items-center gap-2 rounded-full bg-rose-600 px-5 text-xs font-semibold text-white shadow-lg shadow-rose-600/30 hover:bg-rose-500"
+                title="Stop voice playback"
+              >
+                <Square className="h-3.5 w-3.5" /> Stop Voice
+              </button>
+            </>
           )}
 
           {activeConv?.status === "running" ? (

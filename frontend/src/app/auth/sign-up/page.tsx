@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Loader2, Sparkles, UserPlus } from "lucide-react";
+import { Loader2, UserPlus } from "lucide-react";
 import { signUpEmail } from "@/lib/auth";
 import { api } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
@@ -40,12 +40,14 @@ export default function SignUpPage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-bg px-4">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-bg px-4 py-8">
       <div className="w-full max-w-md rounded-2xl border border-border bg-surface p-8 shadow-2xl">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-violet-600 shadow-lg shadow-blue-500/20">
-            <Sparkles className="h-6 w-6 text-white" />
-          </div>
+          <img
+            src="/prem-logo.jpg"
+            alt="PREM logo"
+            className="mb-4 h-20 w-auto rounded-2xl bg-white object-contain p-2 shadow-lg"
+          />
           <h1 className="text-xl font-bold tracking-tight">
             Create your AI ARENA account
           </h1>
@@ -130,6 +132,9 @@ export default function SignUpPage() {
           </Link>
         </p>
       </div>
+      <footer className="mt-6 text-center text-[11px] text-muted">
+        © 2026 Premkumar. All rights reserved.
+      </footer>
     </div>
   );
 }
