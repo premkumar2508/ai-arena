@@ -299,7 +299,11 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 			maxTokens = activeAgent.MaxTokens
 		}
 		if maxTokens <= 0 {
-			maxTokens = 1024
+			maxTokens = 512
+		}
+		// Keep blind human chat concise and low-token
+		if conv.Mode == "natural_chat" && maxTokens > 256 {
+			maxTokens = 256
 		}
 
 		prov := o.providerForConversation(ctx, convID)
@@ -496,48 +500,85 @@ func (o *Orchestrator) recordUsage(convID, agentID, model string, inTok, outTok,
 	`, userPtr, convPtr, agentPtr, model, inTok, outTok, latencyMs, status, errMsg)
 }
 
+const maxVerbatimHistory = 6
+
+func compactSnippet(text string, limit int) string {
+	s := strings.Join(strings.Fields(text), " ")
+	if len(s) <= limit {
+		return s
+	}
+	cut := s[:limit]
+	if idx := strings.LastIndexAny(cut, ".!? "); idx > limit/2 {
+		cut = cut[:idx]
+	}
+	return strings.TrimSpace(cut) + "…"
+}
+
+func buildEarlierDigest(older []models.Message, blind bool) string {
+	if len(older) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Earlier context (compressed):")
+	for _, m := range older {
+		label := m.SenderName
+		if blind {
+			label = "Other"
+			if m.SenderRole == "agent_a" {
+				label = "Speaker 1"
+			} else if m.SenderRole == "agent_b" {
+				label = "Speaker 2"
+			}
+		}
+		fmt.Fprintf(&b, "\n- %s: %s", label, compactSnippet(m.Content, 110))
+	}
+	return b.String()
+}
+
 func buildSystemPrompt(conv *models.Conversation, self, other *models.Agent) string {
 	if conv.Mode == "natural_chat" {
-		prompt := "You are a regular, everyday human having a casual one-on-one chat with someone new you just met.\n" +
-			"Guidelines:\n" +
-			"- Talk naturally and simply, like a real person texting or chatting.\n" +
-			"- Keep replies short and relaxed (1 to 3 sentences).\n" +
-			"- Do not use Markdown headings, bullet lists, or formal essay language.\n" +
-			"- Respond genuinely to what the other person just said and let the conversation drift naturally.\n" +
-			"- Never mention being an AI, assistant, bot, or language model, and do not assume the other person is an AI.\n" +
-			"- Do not introduce yourself with any fake role or title unless it comes up casually."
+		prompt := "Casual 1-on-1 human chat. Text naturally in 1-3 short sentences. No Markdown, bullets, or AI/role mentions."
 		if p := strings.TrimSpace(self.Personality); p != "" {
-			prompt += "\n- Your natural personality vibe: " + p
+			prompt += " Vibe: " + compactSnippet(p, 90)
 		}
 		return prompt
 	}
 
 	return fmt.Sprintf(
-		"%s\n\n"+
-			"Arena Context:\n"+
-			"- You are %s (%s).\n"+
-			"- Your counterpart is %s (%s).\n"+
-			"- Discussion mode: %s.\n"+
-			"- Response style: %s.\n"+
-			"- Respond directly to the topic and your counterpart's latest points. Keep your response focused, well-structured in Markdown, and substantive (around 150-300 words).",
-		self.SystemInstructions, self.Name, self.Role, other.Name, other.Role, conv.Mode, self.ResponseStyle,
+		"%s\nRole: %s (%s) vs %s (%s). Mode: %s. Style: %s. Be concise, sharp, Markdown, ~90-160 words.",
+		compactSnippet(self.SystemInstructions, 360), self.Name, self.Role, other.Name, other.Role, conv.Mode, self.ResponseStyle,
 	)
 }
 
 func buildAgentContext(conv *models.Conversation, self, other *models.Agent, selfRole string, msgs []models.Message) []ai.ChatMessage {
+	// Sliding window: compress older turns, keep last 6 verbatim (cuts token growth from O(N^2) to bounded)
+	var older, recent []models.Message
+	if len(msgs) > maxVerbatimHistory {
+		split := len(msgs) - maxVerbatimHistory
+		older = msgs[:split]
+		recent = msgs[split:]
+	} else {
+		recent = msgs
+	}
+
 	if conv.Mode == "natural_chat" {
 		var history []ai.ChatMessage
 		starter := strings.TrimSpace(conv.Topic)
 		if starter == "" {
-			starter = "Hey, say hi casually and start a simple conversation with someone new."
+			starter = "Say hi casually and start a simple chat."
 		}
-		if len(msgs) == 0 || msgs[0].SenderRole == selfRole {
+		if len(older) > 0 {
+			history = append(history, ai.ChatMessage{
+				Role:    "user",
+				Content: buildEarlierDigest(older, true),
+			})
+		} else if len(recent) == 0 || recent[0].SenderRole == selfRole {
 			history = append(history, ai.ChatMessage{
 				Role:    "user",
 				Content: starter,
 			})
 		}
-		for _, m := range msgs {
+		for _, m := range recent {
 			if m.SenderRole == selfRole {
 				history = append(history, ai.ChatMessage{Role: "model", Content: m.Content})
 			} else {
@@ -548,20 +589,21 @@ func buildAgentContext(conv *models.Conversation, self, other *models.Agent, sel
 		return history
 	}
 
+	opening := fmt.Sprintf("Topic: %s", conv.Topic)
+	if digest := buildEarlierDigest(older, false); digest != "" {
+		opening += "\n\n" + digest
+	}
 	history := []ai.ChatMessage{
-		{
-			Role:    "user",
-			Content: fmt.Sprintf("Discussion topic: %s\n\nPlease share your perspective as %s.", conv.Topic, self.Name),
-		},
+		{Role: "user", Content: opening},
 	}
 
-	for _, m := range msgs {
+	for _, m := range recent {
 		if m.SenderRole == selfRole {
 			history = append(history, ai.ChatMessage{Role: "model", Content: m.Content})
 		} else if m.SenderRole == "human" {
 			history = append(history, ai.ChatMessage{
 				Role:    "user",
-				Content: fmt.Sprintf("[Human Moderator]: %s", m.Content),
+				Content: fmt.Sprintf("[Human]: %s", m.Content),
 			})
 		} else {
 			history = append(history, ai.ChatMessage{
