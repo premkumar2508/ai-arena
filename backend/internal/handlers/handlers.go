@@ -864,6 +864,12 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	}
 	req.Title = strings.TrimSpace(req.Title)
 	req.Topic = strings.TrimSpace(req.Topic)
+	if len(req.Title) > 150 {
+		req.Title = req.Title[:150]
+	}
+	if len(req.Topic) > 2000 {
+		req.Topic = req.Topic[:2000]
+	}
 	if req.Mode == "" {
 		req.Mode = "debate"
 	}
@@ -877,14 +883,32 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	if req.MaxRounds <= 0 {
 		req.MaxRounds = 6
 	}
+	if req.MaxRounds > 25 {
+		req.MaxRounds = 25
+	}
 	if req.MaxOutputTokens <= 0 {
 		req.MaxOutputTokens = 1024
+	}
+	if req.MaxOutputTokens < 64 {
+		req.MaxOutputTokens = 64
+	}
+	if req.MaxOutputTokens > 4096 {
+		req.MaxOutputTokens = 4096
 	}
 	if req.ResponseTimeoutSec <= 0 {
 		req.ResponseTimeoutSec = 60
 	}
+	if req.ResponseTimeoutSec < 10 {
+		req.ResponseTimeoutSec = 10
+	}
+	if req.ResponseTimeoutSec > 120 {
+		req.ResponseTimeoutSec = 120
+	}
 	if req.MaxRequests <= 0 {
 		req.MaxRequests = 30
+	}
+	if req.MaxRequests > 60 {
+		req.MaxRequests = 60
 	}
 
 	uid := s.userIDPtr(r)

@@ -15,6 +15,7 @@ import (
 	"ai-arena/backend/internal/crypto"
 	"ai-arena/backend/internal/db"
 	"ai-arena/backend/internal/handlers"
+	"ai-arena/backend/internal/middleware"
 	"ai-arena/backend/internal/notify"
 	"ai-arena/backend/internal/orchestrator"
 	"ai-arena/backend/internal/ws"
@@ -65,12 +66,23 @@ func main() {
 	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier, cipher, notifier)
 	orch.SetProviderResolver(server.ResolveProviderForUser)
 
+	handler := middleware.Recover(
+		middleware.SecurityHeaders(
+			middleware.MaxBodySize(1 << 20)(
+				middleware.RateLimit(120, 25)(
+					server.Routes(),
+				),
+			),
+		),
+	)
+
 	httpServer := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      server.Routes(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:           ":" + cfg.Port,
+		Handler:        handler,
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   60 * time.Second,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20,
 	}
 
 	go func() {

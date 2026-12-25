@@ -209,6 +209,10 @@ func (o *Orchestrator) loadMessages(ctx context.Context, convID string) ([]model
 
 func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("ORCHESTRATOR PANIC RECOVERED [%s]: %v", convID, rec)
+			o.pauseWithError(convID, "Conversation paused due to an unexpected internal error.")
+		}
 		o.mu.Lock()
 		delete(o.running, convID)
 		o.mu.Unlock()
