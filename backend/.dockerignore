@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+bin/
+server
+server.exe
+*.log
+.DS_Store

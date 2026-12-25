@@ -1,0 +1,698 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"ai-arena/backend/internal/ai"
+	"ai-arena/backend/internal/config"
+	"ai-arena/backend/internal/db"
+	"ai-arena/backend/internal/models"
+	"ai-arena/backend/internal/orchestrator"
+	"ai-arena/backend/internal/ws"
+
+	"github.com/gorilla/websocket"
+)
+
+type Server struct {
+	cfg      *config.Config
+	db       *db.Database
+	provider ai.Provider
+	orch     *orchestrator.Orchestrator
+	hub      *ws.Hub
+	upgrader websocket.Upgrader
+}
+
+func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub) *Server {
+	return &Server{
+		cfg:      cfg,
+		db:       database,
+		provider: provider,
+		orch:     orch,
+		hub:      hub,
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+	}
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/models", s.handleListModels)
+	mux.HandleFunc("POST /api/provider/validate", s.handleValidateProvider)
+	mux.HandleFunc("POST /api/tts", s.handleTTS)
+
+	mux.HandleFunc("GET /api/dashboard/stats", s.handleDashboardStats)
+	mux.HandleFunc("GET /api/analytics", s.handleAnalytics)
+
+	mux.HandleFunc("GET /api/agents", s.handleListAgents)
+	mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
+	mux.HandleFunc("PUT /api/agents/{id}", s.handleUpdateAgent)
+	mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
+
+	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
+	mux.HandleFunc("POST /api/conversations", s.handleCreateConversation)
+	mux.HandleFunc("GET /api/conversations/{id}", s.handleGetConversation)
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/start", s.handleStartConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/pause", s.handlePauseConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/resume", s.handleStartConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/stop", s.handleStopConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/intervene", s.handleIntervene)
+	mux.HandleFunc("GET /api/conversations/{id}/export", s.handleExportMarkdown)
+
+	mux.HandleFunc("GET /ws", s.handleWebSocket)
+
+	return s.withCORS(mux)
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			origin = "*"
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"time":   time.Now().UTC(),
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	dbOK := s.db != nil && s.db.Pool.Ping(r.Context()) == nil
+	writeJSON(w, http.StatusOK, map[string]any{
+		"database_connected": dbOK,
+		"gemini_configured":  s.provider.IsConfigured(),
+		"gemini_model":       s.provider.DefaultModel(),
+		"gemini_tts_model":   s.provider.DefaultTTSModel(),
+		"gemini_tts_models": []string{
+			"gemini-4-live",
+			"gemini-3.8-flash-tts",
+		},
+		"available_models": []string{
+			"gemini-4-hydrogen",
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-4-argon",
+			"gemini-4-live",
+			"gemini-3.5-flash-lite",
+		},
+		"gemini_voices": []string{
+			"Puck", "Aoede", "Kore", "Zephyr", "Charon", "Fenrir",
+			"Leda", "Orus", "Callirrhoe", "Autonoe", "Achird", "Sulafat",
+			"Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Gacrux",
+		},
+	})
+}
+
+func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
+	if !s.provider.IsConfigured() {
+		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured in backend/.env")
+		return
+	}
+	var req struct {
+		Text           string `json:"text"`
+		Voice          string `json:"voice"`
+		Model          string `json:"model"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	if req.Text == "" {
+		writeError(w, http.StatusBadRequest, "text is required")
+		return
+	}
+	if len(req.Text) > 2500 {
+		req.Text = req.Text[:2500]
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	res, err := s.provider.SynthesizeSpeech(ctx, req.Text, req.Voice, req.Model)
+	if err != nil {
+		var convPtr *string
+		if req.ConversationID != "" {
+			convPtr = &req.ConversationID
+		}
+		_, _ = s.db.Pool.Exec(context.Background(), `
+			INSERT INTO api_usage (conversation_id, provider, model, status, error_message)
+			VALUES ($1, 'gemini', $2, 'error', $3)
+		`, convPtr, s.provider.DefaultTTSModel(), err.Error())
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	var convPtr *string
+	if req.ConversationID != "" {
+		convPtr = &req.ConversationID
+	}
+	_, _ = s.db.Pool.Exec(context.Background(), `
+		INSERT INTO api_usage (conversation_id, provider, model, input_tokens, output_tokens, latency_ms, status)
+		VALUES ($1, 'gemini', $2, $3, $4, $5, 'ok')
+	`, convPtr, res.Model, res.InputTokens, res.OutputTokens, res.LatencyMs)
+
+	mime := res.MimeType
+	if mime == "" {
+		mime = "audio/wav"
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-TTS-Model", res.Model)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Audio)
+}
+
+func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	models, err := s.provider.ListModels(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models":           models,
+		"default_model":    s.provider.DefaultModel(),
+		"default_tts_model": s.provider.DefaultTTSModel(),
+	})
+}
+
+func (s *Server) handleValidateProvider(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.provider.ValidateConnection(ctx); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid": true,
+		"model": s.provider.DefaultModel(),
+	})
+}
+
+func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request) {
+	var stats models.DashboardStats
+	ctx := r.Context()
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
+		Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var stats models.DashboardStats
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations`).Scan(&stats.TotalConversations)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE status = 'running'`).Scan(&stats.RunningCount)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents`).Scan(&stats.ActiveAgents)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages`).Scan(&stats.TotalMessages)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM api_usage`).
+		Scan(&stats.APIRequestsUsed, &stats.TotalInputTokens, &stats.TotalOutputTokens)
+
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message, created_at
+		FROM api_usage ORDER BY created_at DESC LIMIT 50
+	`)
+	recent := []models.APIUsage{}
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var u models.APIUsage
+			if err := rows.Scan(&u.ID, &u.ConversationID, &u.AgentID, &u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens, &u.LatencyMs, &u.Status, &u.ErrorMessage, &u.CreatedAt); err == nil {
+				recent = append(recent, u)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary":      stats,
+		"recent_usage": recent,
+		"model":        s.provider.DefaultModel(),
+	})
+}
+
+func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Pool.Query(r.Context(), `
+		SELECT id, name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset, created_at, updated_at
+		FROM agents ORDER BY is_preset DESC, created_at ASC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	agents := []models.Agent{}
+	for rows.Next() {
+		var a models.Agent
+		if err := rows.Scan(
+			&a.ID, &a.Name, &a.Role, &a.Avatar, &a.AccentColor, &a.Provider, &a.Model,
+			&a.Personality, &a.SystemInstructions, &a.ResponseStyle, &a.Temperature, &a.MaxTokens, &a.IsPreset, &a.CreatedAt, &a.UpdatedAt,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		agents = append(agents, a)
+	}
+	writeJSON(w, http.StatusOK, agents)
+}
+
+func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
+	var req models.Agent
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.SystemInstructions = strings.TrimSpace(req.SystemInstructions)
+	if req.Name == "" || req.SystemInstructions == "" {
+		writeError(w, http.StatusBadRequest, "name and system_instructions are required")
+		return
+	}
+	if req.Model == "" {
+		req.Model = s.provider.DefaultModel()
+	}
+	if req.Provider == "" {
+		req.Provider = "gemini"
+	}
+	if req.AccentColor == "" {
+		req.AccentColor = "blue"
+	}
+	if req.ResponseStyle == "" {
+		req.ResponseStyle = "analytical"
+	}
+	if req.Avatar == "" {
+		req.Avatar = "bot"
+	}
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = 1024
+	}
+
+	err := s.db.Pool.QueryRow(r.Context(), `
+		INSERT INTO agents (name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,FALSE)
+		RETURNING id, created_at, updated_at
+	`, req.Name, req.Role, req.Avatar, req.AccentColor, req.Provider, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens).
+		Scan(&req.ID, &req.CreatedAt, &req.UpdatedAt)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, req)
+}
+
+func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req models.Agent
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	_, err := s.db.Pool.Exec(r.Context(), `
+		UPDATE agents
+		SET name=$1, role=$2, accent_color=$3, model=$4, personality=$5, system_instructions=$6, response_style=$7, temperature=$8, max_tokens=$9, updated_at=NOW()
+		WHERE id=$10
+	`, req.Name, req.Role, req.AccentColor, req.Model, req.Personality, req.SystemInstructions, req.ResponseStyle, req.Temperature, req.MaxTokens, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	req.ID = id
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_, err := s.db.Pool.Exec(r.Context(), `DELETE FROM agents WHERE id = $1`, id)
+	if err != nil {
+		writeError(w, http.StatusConflict, "Cannot delete an agent that is used in an existing conversation.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	query := `
+		SELECT c.id, c.title, c.topic, c.mode, c.status, c.agent_a_id, c.agent_b_id, c.current_round, c.max_rounds, c.current_turn, c.summary, c.error_message, c.created_at, c.updated_at,
+		       a.name, a.role, a.accent_color, a.model,
+		       b.name, b.role, b.accent_color, b.model,
+		       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
+		       (SELECT COALESCE(SUM(input_tokens), 0) FROM api_usage u WHERE u.conversation_id = c.id),
+		       (SELECT COALESCE(SUM(output_tokens), 0) FROM api_usage u WHERE u.conversation_id = c.id),
+		       (SELECT COUNT(*) FROM api_usage u WHERE u.conversation_id = c.id)
+		FROM conversations c
+		JOIN agents a ON a.id = c.agent_a_id
+		JOIN agents b ON b.id = c.agent_b_id
+	`
+	var args []any
+	if statusFilter != "" && statusFilter != "all" {
+		query += ` WHERE c.status = $1`
+		args = append(args, statusFilter)
+	}
+	query += ` ORDER BY c.updated_at DESC`
+
+	rows, err := s.db.Pool.Query(r.Context(), query, args...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	convs := []models.Conversation{}
+	for rows.Next() {
+		var c models.Conversation
+		var a, b models.Agent
+		if err := rows.Scan(
+			&c.ID, &c.Title, &c.Topic, &c.Mode, &c.Status, &c.AgentAID, &c.AgentBID,
+			&c.CurrentRound, &c.MaxRounds, &c.CurrentTurn, &c.Summary, &c.ErrorMessage, &c.CreatedAt, &c.UpdatedAt,
+			&a.Name, &a.Role, &a.AccentColor, &a.Model,
+			&b.Name, &b.Role, &b.AccentColor, &b.Model,
+			&c.MessageCount, &c.InputTokens, &c.OutputTokens, &c.APIRequests,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		a.ID = c.AgentAID
+		b.ID = c.AgentBID
+		c.AgentA = &a
+		c.AgentB = &b
+		convs = append(convs, c)
+	}
+	writeJSON(w, http.StatusOK, convs)
+}
+
+type createConversationRequest struct {
+	Title               string `json:"title"`
+	Topic               string `json:"topic"`
+	Mode                string `json:"mode"`
+	AgentAID            string `json:"agent_a_id"`
+	AgentBID            string `json:"agent_b_id"`
+	MaxRounds           int    `json:"max_rounds"`
+	MaxOutputTokens     int    `json:"max_output_tokens"`
+	ResponseTimeoutSec  int    `json:"response_timeout_sec"`
+	AutoContinue        bool   `json:"auto_continue"`
+	EnableSummary       bool   `json:"enable_summary"`
+	StopOnAgreement     bool   `json:"stop_on_agreement"`
+	AllowHumanIntervene bool   `json:"allow_human_intervene"`
+	MaxRequests         int    `json:"max_requests"`
+	AutoStart           bool   `json:"auto_start"`
+}
+
+func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
+	var req createConversationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	req.Topic = strings.TrimSpace(req.Topic)
+	if req.Mode == "" {
+		req.Mode = "debate"
+	}
+	if req.Mode == "natural_chat" && req.Title == "" {
+		req.Title = "Blind Human Chat"
+	}
+	if req.AgentAID == "" || req.AgentBID == "" || req.Title == "" || (req.Mode != "natural_chat" && req.Topic == "") {
+		writeError(w, http.StatusBadRequest, "title, agents, and topic (unless mode is natural_chat) are required")
+		return
+	}
+	if req.MaxRounds <= 0 {
+		req.MaxRounds = 6
+	}
+	if req.MaxOutputTokens <= 0 {
+		req.MaxOutputTokens = 1024
+	}
+	if req.ResponseTimeoutSec <= 0 {
+		req.ResponseTimeoutSec = 60
+	}
+	if req.MaxRequests <= 0 {
+		req.MaxRequests = 30
+	}
+
+	var id string
+	err := s.db.Pool.QueryRow(r.Context(), `
+		INSERT INTO conversations (title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn)
+		VALUES ($1, $2, $3, 'idle', $4, $5, 0, $6, 'A')
+		RETURNING id
+	`, req.Title, req.Topic, req.Mode, req.AgentAID, req.AgentBID, req.MaxRounds).Scan(&id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	_, _ = s.db.Pool.Exec(r.Context(), `
+		INSERT INTO conversation_settings (conversation_id, max_rounds, max_output_tokens, response_timeout_sec, auto_continue, enable_summary, stop_on_agreement, allow_human_intervene, max_requests)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, id, req.MaxRounds, req.MaxOutputTokens, req.ResponseTimeoutSec, req.AutoContinue, req.EnableSummary, req.StopOnAgreement, req.AllowHumanIntervene, req.MaxRequests)
+
+	if req.AutoStart && s.provider.IsConfigured() {
+		_ = s.orch.Start(id)
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+}
+
+func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ctx := r.Context()
+	var c models.Conversation
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn, summary, error_message, created_at, updated_at
+		FROM conversations WHERE id = $1
+	`, id).Scan(
+		&c.ID, &c.Title, &c.Topic, &c.Mode, &c.Status, &c.AgentAID, &c.AgentBID,
+		&c.CurrentRound, &c.MaxRounds, &c.CurrentTurn, &c.Summary, &c.ErrorMessage, &c.CreatedAt, &c.UpdatedAt,
+	)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
+
+	c.AgentA = s.fetchAgent(ctx, c.AgentAID)
+	c.AgentB = s.fetchAgent(ctx, c.AgentBID)
+
+	var st models.ConversationSettings
+	if err := s.db.Pool.QueryRow(ctx, `
+		SELECT conversation_id, max_rounds, max_output_tokens, response_timeout_sec, auto_continue, enable_summary, stop_on_agreement, allow_human_intervene, max_requests
+		FROM conversation_settings WHERE conversation_id = $1
+	`, id).Scan(&st.ConversationID, &st.MaxRounds, &st.MaxOutputTokens, &st.ResponseTimeoutSec, &st.AutoContinue, &st.EnableSummary, &st.StopOnAgreement, &st.AllowHumanIntervene, &st.MaxRequests); err == nil {
+		c.Settings = &st
+	}
+
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id = $1`, id).Scan(&c.MessageCount)
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COUNT(*) FROM api_usage WHERE conversation_id = $1`, id).
+		Scan(&c.InputTokens, &c.OutputTokens, &c.APIRequests)
+
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT id, conversation_id, agent_id, sender_role, sender_name, model, round_number, sequence_number, content, input_tokens, output_tokens, latency_ms, created_at
+		FROM messages WHERE conversation_id = $1 ORDER BY sequence_number ASC
+	`, id)
+	messages := []models.Message{}
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var m models.Message
+			if err := rows.Scan(&m.ID, &m.ConversationID, &m.AgentID, &m.SenderRole, &m.SenderName, &m.Model, &m.RoundNumber, &m.SequenceNumber, &m.Content, &m.InputTokens, &m.OutputTokens, &m.LatencyMs, &m.CreatedAt); err == nil {
+				messages = append(messages, m)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation": c,
+		"messages":     messages,
+	})
+}
+
+func (s *Server) fetchAgent(ctx context.Context, id string) *models.Agent {
+	var a models.Agent
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT id, name, role, avatar, accent_color, provider, model, personality, system_instructions, response_style, temperature, max_tokens, is_preset, created_at, updated_at
+		FROM agents WHERE id = $1
+	`, id).Scan(&a.ID, &a.Name, &a.Role, &a.Avatar, &a.AccentColor, &a.Provider, &a.Model, &a.Personality, &a.SystemInstructions, &a.ResponseStyle, &a.Temperature, &a.MaxTokens, &a.IsPreset, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return nil
+	}
+	return &a
+}
+
+func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = s.orch.Stop(id)
+	_, err := s.db.Pool.Exec(r.Context(), `DELETE FROM conversations WHERE id = $1`, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleStartConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.provider.IsConfigured() {
+		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured. Set it in backend/.env and restart the backend.")
+		return
+	}
+	if err := s.orch.Start(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "running"})
+}
+
+func (s *Server) handlePauseConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.orch.Pause(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "paused"})
+}
+
+func (s *Server) handleStopConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.orch.Stop(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "completed"})
+}
+
+func (s *Server) handleIntervene(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Content string `json:"content"`
+		Target  string `json:"target"` // "both", "agent_a", "agent_b"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "content is required")
+		return
+	}
+
+	var seq int
+	var round int
+	_ = s.db.Pool.QueryRow(r.Context(), `SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM messages WHERE conversation_id = $1`, id).Scan(&seq)
+	_ = s.db.Pool.QueryRow(r.Context(), `SELECT GREATEST(current_round, 1) FROM conversations WHERE id = $1`, id).Scan(&round)
+
+	senderName := "Human Moderator"
+	if req.Target == "agent_a" {
+		senderName = "Human → Agent A"
+	} else if req.Target == "agent_b" {
+		senderName = "Human → Agent B"
+	}
+
+	var msg models.Message
+	err := s.db.Pool.QueryRow(r.Context(), `
+		INSERT INTO messages (conversation_id, sender_role, sender_name, round_number, sequence_number, content)
+		VALUES ($1, 'human', $2, $3, $4, $5)
+		RETURNING id, conversation_id, agent_id, sender_role, sender_name, model, round_number, sequence_number, content, input_tokens, output_tokens, latency_ms, created_at
+	`, id, senderName, round, seq, strings.TrimSpace(req.Content)).Scan(
+		&msg.ID, &msg.ConversationID, &msg.AgentID, &msg.SenderRole, &msg.SenderName, &msg.Model,
+		&msg.RoundNumber, &msg.SequenceNumber, &msg.Content, &msg.InputTokens, &msg.OutputTokens, &msg.LatencyMs, &msg.CreatedAt,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if req.Target == "agent_a" {
+		_, _ = s.db.Pool.Exec(r.Context(), `UPDATE conversations SET current_turn = 'A', updated_at = NOW() WHERE id = $1`, id)
+	} else if req.Target == "agent_b" {
+		_, _ = s.db.Pool.Exec(r.Context(), `UPDATE conversations SET current_turn = 'B', updated_at = NOW() WHERE id = $1`, id)
+	}
+
+	s.hub.Broadcast(ws.Event{
+		Type:           "message_created",
+		ConversationID: id,
+		Payload:        msg,
+	})
+	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var title, topic, mode, status, summary string
+	if err := s.db.Pool.QueryRow(r.Context(), `SELECT title, topic, mode, status, summary FROM conversations WHERE id = $1`, id).
+		Scan(&title, &topic, &mode, &status, &summary); err != nil {
+		writeError(w, http.StatusNotFound, "conversation not found")
+		return
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n**Topic:** %s\n**Mode:** %s\n**Status:** %s\n\n---\n\n", title, topic, mode, status)
+
+	rows, err := s.db.Pool.Query(r.Context(), `
+		SELECT sender_name, round_number, content, created_at FROM messages WHERE conversation_id = $1 ORDER BY sequence_number ASC
+	`, id)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var name, content string
+			var round int
+			var ts time.Time
+			if err := rows.Scan(&name, &round, &content, &ts); err == nil {
+				fmt.Fprintf(&b, "### %s (Round %d)\n\n%s\n\n", name, round, content)
+			}
+		}
+	}
+	if summary != "" {
+		fmt.Fprintf(&b, "---\n\n# AI-Generated Final Summary\n\n%s\n", summary)
+	}
+
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"ai-arena-%s.md\"", id[:8]))
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	convID := r.URL.Query().Get("conversation_id")
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.hub.Register(conn, convID)
+	defer s.hub.Unregister(conn)
+
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+}

@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"ai-arena/backend/internal/ai"
+	"ai-arena/backend/internal/config"
+	"ai-arena/backend/internal/db"
+	"ai-arena/backend/internal/handlers"
+	"ai-arena/backend/internal/orchestrator"
+	"ai-arena/backend/internal/ws"
+)
+
+func main() {
+	cfg := config.Load()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	database, err := db.Connect(ctx, cfg.DatabaseURL)
+	cancel()
+	if err != nil {
+		log.Fatalf("database connection failed: %v", err)
+	}
+	defer database.Close()
+
+	provider := ai.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.GeminiTTSModel)
+	if !provider.IsConfigured() {
+		log.Println("WARNING: GEMINI_API_KEY is not set in backend/.env. The UI will display a configuration notice until set.")
+	} else {
+		log.Printf("Gemini provider configured (text: %s, tts: %s)", provider.DefaultModel(), provider.DefaultTTSModel())
+	}
+
+	hub := ws.NewHub()
+	orch := orchestrator.New(database, provider, hub)
+	server := handlers.NewServer(cfg, database, provider, orch, hub)
+
+	httpServer := &http.Server{
+		Addr:         ":" + cfg.Port,
+		Handler:      server.Routes(),
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	go func() {
+		log.Printf("AI ARENA backend listening on http://localhost:%s", cfg.Port)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+
+	log.Println("Shutting down backend...")
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutCancel()
+	_ = httpServer.Shutdown(shutCtx)
+}
