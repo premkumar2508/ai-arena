@@ -17,6 +17,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   authEnabled: boolean;
+  isAdmin: boolean;
   approvalStatus: ApprovalStatus;
   refreshSession: () => Promise<void>;
   signOut: () => Promise<void>;
@@ -26,6 +27,7 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   loading: true,
   authEnabled: false,
+  isAdmin: false,
   approvalStatus: "approved",
   refreshSession: async () => {},
   signOut: async () => {},
@@ -38,6 +40,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [checkingApproval, setCheckingApproval] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [approvalStatus, setApprovalStatus] =
     useState<ApprovalStatus>("approved");
 
@@ -58,8 +61,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (me?.approval_status) {
           setApprovalStatus(me.approval_status);
         }
+        setIsAdmin(Boolean(me?.is_admin));
       } else {
         setApprovalStatus("approved");
+        setIsAdmin(!enabled);
       }
     } finally {
       setLoading(false);
@@ -107,6 +112,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = async () => {
     await signOutUser();
     setUser(null);
+    setIsAdmin(false);
     setApprovalStatus("approved");
     router.replace("/auth/sign-in");
   };
@@ -191,6 +197,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         loading,
         authEnabled,
+        isAdmin,
         approvalStatus,
         refreshSession,
         signOut,

@@ -81,7 +81,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
 	mux.HandleFunc("GET /api/admin/approve", s.handleAdminApprove)
-	mux.HandleFunc("POST /api/admin/send-daily-report", s.requireAuthOnly(s.handleSendDailyReport))
+	mux.HandleFunc("GET /api/admin/overview", s.requireAdmin(s.handleAdminOverview))
+	mux.HandleFunc("POST /api/admin/users/status", s.requireAdmin(s.handleAdminSetUserStatus))
+	mux.HandleFunc("POST /api/admin/send-daily-report", s.requireAdmin(s.handleSendDailyReport))
 	mux.HandleFunc("GET /api/me", s.requireAuthOnly(s.handleMe))
 	mux.HandleFunc("POST /api/auth/notify", s.requireAuthOnly(s.handleAuthNotify))
 	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
@@ -180,16 +182,38 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
+func (s *Server) isAdminUser(u *auth.User) bool {
+	if !s.authEnabled() {
+		return true
+	}
+	return u != nil && strings.EqualFold(u.Email, strings.TrimSpace(s.cfg.NotifyEmail))
+}
+
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuthOnly(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAdminUser(auth.UserFromContext(r.Context())) {
+			writeError(w, http.StatusForbidden, "Admin access required")
+			return
+		}
+		next(w, r)
+	})
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	approval := "approved"
+	isAdmin := false
 	if s.authEnabled() && u != nil {
 		approval = s.getUserApprovalStatus(r.Context(), u.Email)
+		isAdmin = s.isAdminUser(u)
+	} else if !s.authEnabled() {
+		isAdmin = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"auth_enabled":    s.authEnabled(),
 		"user":            u,
 		"approval_status": approval,
+		"is_admin":        isAdmin,
 	})
 }
 
@@ -1364,4 +1388,169 @@ func (s *Server) AlertQuotaExceeded(userID, model, reason string) {
 	if err := s.notifier.SendQuotaExceededAlert(ctx, userLabel, model, reason, usedToday, limit); err != nil {
 		fmt.Printf("quota alert email error: %v\n", err)
 	}
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	nowUTC := time.Now().UTC()
+	dayStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	limit := s.cfg.DailyRequestLimit
+	if limit <= 0 {
+		limit = 500
+	}
+
+	type adminUserRow struct {
+		Email          string    `json:"email"`
+		Name           string    `json:"name"`
+		ApprovalStatus string    `json:"approval_status"`
+		CreatedAt      time.Time `json:"created_at"`
+		TotalRequests  int       `json:"total_requests"`
+		RequestsToday  int       `json:"requests_today"`
+		TokensToday    int       `json:"tokens_today"`
+		Conversations  int       `json:"conversations"`
+		HasCustomKey   bool      `json:"has_custom_key"`
+		IsAdmin        bool      `json:"is_admin"`
+	}
+
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT email, name, approval_status, created_at FROM users ORDER BY created_at DESC
+	`)
+	users := []adminUserRow{}
+	pendingCount, approvedCount, rejectedCount := 0, 0, 0
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var u adminUserRow
+			if err := rows.Scan(&u.Email, &u.Name, &u.ApprovalStatus, &u.CreatedAt); err != nil {
+				continue
+			}
+			u.IsAdmin = strings.EqualFold(u.Email, strings.TrimSpace(s.cfg.NotifyEmail))
+			switch u.ApprovalStatus {
+			case "pending":
+				pendingCount++
+			case "rejected":
+				rejectedCount++
+			default:
+				approvedCount++
+			}
+			// Join Neon Auth user id if present
+			var authID string
+			_ = s.db.Pool.QueryRow(ctx, `SELECT id FROM neon_auth."user" WHERE LOWER(email) = LOWER($1)`, u.Email).Scan(&authID)
+			if authID != "" {
+				_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM api_usage WHERE user_id = $1`, authID).Scan(&u.TotalRequests)
+				_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*)::int, COALESCE(SUM(input_tokens + output_tokens), 0)::int FROM api_usage WHERE user_id = $1 AND created_at >= $2`, authID, dayStart).Scan(&u.RequestsToday, &u.TokensToday)
+				_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM conversations WHERE user_id = $1`, authID).Scan(&u.Conversations)
+				var preview string
+				if err := s.db.Pool.QueryRow(ctx, `SELECT key_preview FROM user_settings WHERE user_id = $1`, authID).Scan(&preview); err == nil && preview != "" {
+					u.HasCustomKey = true
+				}
+			}
+			users = append(users, u)
+		}
+	}
+
+	var totalReqsToday, totalToksToday int
+	_ = s.db.Pool.QueryRow(ctx, `SELECT COUNT(*)::int, COALESCE(SUM(input_tokens + output_tokens), 0)::int FROM api_usage WHERE created_at >= $1`, dayStart).Scan(&totalReqsToday, &totalToksToday)
+
+	type modelUsageRow struct {
+		UserLabel   string  `json:"user_label"`
+		Model       string  `json:"model"`
+		Requests    int     `json:"requests"`
+		Tokens      int     `json:"tokens"`
+		DailyLimit  int     `json:"daily_limit"`
+		PercentUsed float64 `json:"percent_used"`
+		Remaining   int     `json:"remaining"`
+	}
+	modelRows := []modelUsageRow{}
+	mRows, err := s.db.Pool.Query(ctx, `
+		SELECT COALESCE(NULLIF(user_id, ''), 'anonymous'), model, COUNT(*)::int, COALESCE(SUM(input_tokens + output_tokens), 0)::int
+		FROM api_usage WHERE created_at >= $1
+		GROUP BY COALESCE(NULLIF(user_id, ''), 'anonymous'), model
+		ORDER BY COUNT(*) DESC
+	`, dayStart)
+	if err == nil {
+		defer mRows.Close()
+		for mRows.Next() {
+			var uid, model string
+			var reqs, toks int
+			if err := mRows.Scan(&uid, &model, &reqs, &toks); err != nil {
+				continue
+			}
+			label := uid
+			if uid != "anonymous" {
+				var email, name string
+				if err := s.db.Pool.QueryRow(ctx, `SELECT email, name FROM neon_auth."user" WHERE id = $1`, uid).Scan(&email, &name); err == nil && email != "" {
+					label = email
+					if name != "" {
+						label = fmt.Sprintf("%s (%s)", name, email)
+					}
+				}
+			}
+			pct := (float64(reqs) / float64(limit)) * 100
+			rem := limit - reqs
+			if rem < 0 {
+				rem = 0
+			}
+			modelRows = append(modelRows, modelUsageRow{
+				UserLabel:   label,
+				Model:       model,
+				Requests:    reqs,
+				Tokens:      toks,
+				DailyLimit:  limit,
+				PercentUsed: pct,
+				Remaining:   rem,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": map[string]any{
+			"total_users":          len(users),
+			"pending_users":        pendingCount,
+			"approved_users":       approvedCount,
+			"rejected_users":       rejectedCount,
+			"requests_today":       totalReqsToday,
+			"tokens_today":         totalToksToday,
+			"daily_request_limit":  limit,
+			"email_alerts_enabled": s.notifier != nil && s.notifier.Enabled(),
+		},
+		"users":           users,
+		"today_by_model":  modelRows,
+	})
+}
+
+func (s *Server) handleAdminSetUserStatus(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email  string `json:"email"`
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Email = strings.TrimSpace(req.Email)
+	req.Status = strings.ToLower(strings.TrimSpace(req.Status))
+	if req.Email == "" || (req.Status != "approved" && req.Status != "rejected" && req.Status != "pending") {
+		writeError(w, http.StatusBadRequest, "valid email and status (approved, rejected, pending) required")
+		return
+	}
+	if strings.EqualFold(req.Email, strings.TrimSpace(s.cfg.NotifyEmail)) && req.Status != "approved" {
+		writeError(w, http.StatusBadRequest, "Cannot revoke admin account")
+		return
+	}
+	tag, err := s.db.Pool.Exec(r.Context(), `
+		UPDATE users SET approval_status = $1 WHERE LOWER(email) = LOWER($2)
+	`, req.Status, req.Email)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email":           req.Email,
+		"approval_status": req.Status,
+	})
 }

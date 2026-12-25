@@ -22,9 +22,9 @@ type GeminiProvider struct {
 	defaultModel    string
 	defaultTTSModel string
 
-	mu         sync.RWMutex
+	mu          sync.RWMutex
 	modelsCache []ModelInfo
-	modelsAt   time.Time
+	modelsAt    time.Time
 }
 
 func NewGeminiProvider(apiKey, defaultModel string, defaultTTSModel ...string) *GeminiProvider {
@@ -115,8 +115,35 @@ func (g *GeminiProvider) GenerateResponse(ctx context.Context, req GenerateReque
 		cfg.Temperature = &t
 	}
 
+	if strings.Contains(strings.ToLower(model), "tts") {
+		return nil, fmt.Errorf("%s is a Voice/TTS model and cannot be used for text chat. Pick a chat model (e.g., gemini-4-hydrogen or gemini-3.5-flash-lite) for agents, and select TTS models in Voice Settings.", model)
+	}
+
 	start := time.Now()
 	resp, err := client.Models.GenerateContent(ctx, model, contents, cfg)
+	// Some Gemini/Gemma models reject SystemInstruction ("Developer instruction is not enabled").
+	// Retry automatically by folding the instruction into the first user message.
+	if err != nil && cfg.SystemInstruction != nil {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "developer instruction") || strings.Contains(lowerErr, "system instruction") || strings.Contains(lowerErr, "system_instruction") {
+			cfg.SystemInstruction = nil
+			fallbackContents := make([]*genai.Content, 0, len(contents)+1)
+			sysText := strings.TrimSpace(req.SystemInstructions)
+			if len(contents) > 0 && contents[0].Role == "user" {
+				merged := []*genai.Part{genai.NewPartFromText(sysText + "\n\n")}
+				merged = append(merged, contents[0].Parts...)
+				fallbackContents = append(fallbackContents, &genai.Content{Role: "user", Parts: merged})
+				fallbackContents = append(fallbackContents, contents[1:]...)
+			} else {
+				fallbackContents = append(fallbackContents, &genai.Content{
+					Role:  "user",
+					Parts: []*genai.Part{genai.NewPartFromText(sysText)},
+				})
+				fallbackContents = append(fallbackContents, contents...)
+			}
+			resp, err = client.Models.GenerateContent(ctx, model, fallbackContents, cfg)
+		}
+	}
 	latency := int(time.Since(start).Milliseconds())
 	if err != nil {
 		return nil, err
@@ -131,7 +158,8 @@ func (g *GeminiProvider) GenerateResponse(ctx context.Context, req GenerateReque
 	outTok := 0
 	if resp.UsageMetadata != nil {
 		inTok = int(resp.UsageMetadata.PromptTokenCount)
-		outTok = int(resp.UsageMetadata.CandidatesTokenCount)
+		// Include internal thinking/reasoning tokens so counts match Google AI Studio
+		outTok = int(resp.UsageMetadata.CandidatesTokenCount + resp.UsageMetadata.ThoughtsTokenCount)
 	}
 
 	return &GenerateResponse{
@@ -195,6 +223,7 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 	}
 
 	var out strings.Builder
+	inTok, outTok := 0, 0
 	for {
 		msg, err := session.Receive()
 		if err != nil {
@@ -202,6 +231,10 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 				break
 			}
 			return nil, fmt.Errorf("Gemini Live receive (%s): %w", model, err)
+		}
+		if msg.UsageMetadata != nil {
+			inTok = int(msg.UsageMetadata.PromptTokenCount)
+			outTok = int(msg.UsageMetadata.ResponseTokenCount + msg.UsageMetadata.ThoughtsTokenCount)
 		}
 		if msg.ServerContent != nil {
 			if msg.ServerContent.ModelTurn != nil {
@@ -223,9 +256,11 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 	}
 
 	return &GenerateResponse{
-		Content:   text,
-		LatencyMs: int(time.Since(start).Milliseconds()),
-		Model:     model,
+		Content:      text,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		LatencyMs:    int(time.Since(start).Milliseconds()),
+		Model:        model,
 	}, nil
 }
 
@@ -308,7 +343,7 @@ func (g *GeminiProvider) SynthesizeSpeech(ctx context.Context, text, voiceName, 
 	inTok, outTok := 0, 0
 	if resp.UsageMetadata != nil {
 		inTok = int(resp.UsageMetadata.PromptTokenCount)
-		outTok = int(resp.UsageMetadata.CandidatesTokenCount)
+		outTok = int(resp.UsageMetadata.CandidatesTokenCount + resp.UsageMetadata.ThoughtsTokenCount)
 	}
 
 	return &SpeechResponse{
@@ -377,6 +412,7 @@ func (g *GeminiProvider) synthesizeViaLiveAPI(ctx context.Context, text, voiceNa
 
 	var pcm []byte
 	mimeType := ""
+	inTok, outTok := 0, 0
 	for {
 		msg, err := session.Receive()
 		if err != nil {
@@ -384,6 +420,10 @@ func (g *GeminiProvider) synthesizeViaLiveAPI(ctx context.Context, text, voiceNa
 				break
 			}
 			return nil, fmt.Errorf("Gemini Live receive (%s): %w", model, err)
+		}
+		if msg.UsageMetadata != nil {
+			inTok = int(msg.UsageMetadata.PromptTokenCount)
+			outTok = int(msg.UsageMetadata.ResponseTokenCount + msg.UsageMetadata.ThoughtsTokenCount)
 		}
 		if msg.ServerContent != nil {
 			if msg.ServerContent.ModelTurn != nil {
@@ -418,10 +458,12 @@ func (g *GeminiProvider) synthesizeViaLiveAPI(ctx context.Context, text, voiceNa
 	latency := int(time.Since(start).Milliseconds())
 
 	return &SpeechResponse{
-		Audio:    wav,
-		MimeType: "audio/wav",
-		Model:    model,
-		LatencyMs: latency,
+		Audio:        wav,
+		MimeType:     "audio/wav",
+		Model:        model,
+		LatencyMs:    latency,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
 	}, nil
 }
 
@@ -542,7 +584,7 @@ func wrapPCMAsWAV(pcm []byte, sampleRate, numChannels, bitsPerSample int) []byte
 	copy(header[8:12], "WAVE")
 	copy(header[12:16], "fmt ")
 	binary.LittleEndian.PutUint32(header[16:20], 16) // PCM fmt chunk size
-	binary.LittleEndian.PutUint16(header[20:22], 1) // AudioFormat = 1 (PCM)
+	binary.LittleEndian.PutUint16(header[20:22], 1)  // AudioFormat = 1 (PCM)
 	binary.LittleEndian.PutUint16(header[22:24], uint16(numChannels))
 	binary.LittleEndian.PutUint32(header[24:28], uint32(sampleRate))
 	binary.LittleEndian.PutUint32(header[28:32], uint32(byteRate))

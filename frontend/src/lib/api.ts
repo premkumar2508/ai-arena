@@ -44,7 +44,52 @@ export const api = {
       auth_enabled: boolean;
       user: { id: string; email: string; name?: string } | null;
       approval_status: "approved" | "pending" | "rejected";
+      is_admin: boolean;
     }>("/api/me"),
+  getAdminOverview: () =>
+    req<{
+      summary: {
+        total_users: number;
+        pending_users: number;
+        approved_users: number;
+        rejected_users: number;
+        requests_today: number;
+        tokens_today: number;
+        daily_request_limit: number;
+        email_alerts_enabled: boolean;
+      };
+      users: Array<{
+        email: string;
+        name: string;
+        approval_status: "approved" | "pending" | "rejected";
+        created_at: string;
+        total_requests: number;
+        requests_today: number;
+        tokens_today: number;
+        conversations: number;
+        has_custom_key: boolean;
+        is_admin: boolean;
+      }>;
+      today_by_model: Array<{
+        user_label: string;
+        model: string;
+        requests: number;
+        tokens: number;
+        daily_limit: number;
+        percent_used: number;
+        remaining: number;
+      }>;
+    }>("/api/admin/overview"),
+  setAdminUserStatus: (email: string, status: "approved" | "rejected" | "pending") =>
+    req<{ email: string; approval_status: string }>("/api/admin/users/status", {
+      method: "POST",
+      body: JSON.stringify({ email, status }),
+    }),
+  sendDailyReport: () =>
+    req<{ sent: boolean; to: string; limit: number }>(
+      "/api/admin/send-daily-report",
+      { method: "POST" }
+    ),
   listModels: () =>
     req<{
       models: Array<{

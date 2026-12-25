@@ -59,14 +59,16 @@ export function ModelSelect({
   const [customMode, setCustomMode] = useState(false);
 
   const grouped = {
-    "Gemini 4": models.filter((m) => m.category === "gemini-4"),
+    "Gemini 4 (Chat)": models.filter((m) => m.category === "gemini-4"),
     "Live API (Voice & Chat)": models.filter((m) => m.category === "live"),
-    "Voice / TTS": models.filter((m) => m.category === "tts"),
     "All Other Gemini Models": models.filter(
       (m) =>
         m.category !== "gemini-4" &&
         m.category !== "live" &&
         m.category !== "tts"
+    ),
+    "Voice / TTS Only (Use in Voice Settings)": models.filter(
+      (m) => m.category === "tts"
     ),
   };
 
