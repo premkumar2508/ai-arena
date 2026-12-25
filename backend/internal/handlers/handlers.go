@@ -11,8 +11,10 @@ import (
 	"ai-arena/backend/internal/ai"
 	"ai-arena/backend/internal/auth"
 	"ai-arena/backend/internal/config"
+	"ai-arena/backend/internal/crypto"
 	"ai-arena/backend/internal/db"
 	"ai-arena/backend/internal/models"
+	"ai-arena/backend/internal/notify"
 	"ai-arena/backend/internal/orchestrator"
 	"ai-arena/backend/internal/ws"
 
@@ -26,10 +28,12 @@ type Server struct {
 	orch     *orchestrator.Orchestrator
 	hub      *ws.Hub
 	verifier *auth.Verifier
+	cipher   *crypto.Cipher
+	notifier *notify.Notifier
 	upgrader websocket.Upgrader
 }
 
-func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub, verifier *auth.Verifier) *Server {
+func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub, verifier *auth.Verifier, cipher *crypto.Cipher, notifier *notify.Notifier) *Server {
 	return &Server{
 		cfg:      cfg,
 		db:       database,
@@ -37,10 +41,35 @@ func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, 
 		orch:     orch,
 		hub:      hub,
 		verifier: verifier,
+		cipher:   cipher,
+		notifier: notifier,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+}
+
+func (s *Server) ResolveProviderForUser(ctx context.Context, userID string) ai.Provider {
+	if userID == "" || s.cipher == nil {
+		return s.provider
+	}
+	var encrypted string
+	err := s.db.Pool.QueryRow(ctx, `SELECT encrypted_gemini_key FROM user_settings WHERE user_id = $1`, userID).Scan(&encrypted)
+	if err != nil || encrypted == "" {
+		return s.provider
+	}
+	apiKey, err := s.cipher.Decrypt(encrypted)
+	if err != nil || strings.TrimSpace(apiKey) == "" {
+		return s.provider
+	}
+	return ai.NewGeminiProvider(apiKey, s.provider.DefaultModel(), s.provider.DefaultTTSModel())
+}
+
+func (s *Server) providerForRequest(r *http.Request) ai.Provider {
+	if u := auth.UserFromContext(r.Context()); u != nil && u.ID != "" {
+		return s.ResolveProviderForUser(r.Context(), u.ID)
+	}
+	return s.provider
 }
 
 func (s *Server) Routes() http.Handler {
@@ -50,6 +79,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
 	mux.HandleFunc("GET /api/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/auth/notify", s.requireAuth(s.handleAuthNotify))
+	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
+	mux.HandleFunc("PUT /api/settings/api-key", s.requireAuth(s.handleSaveAPIKey))
+	mux.HandleFunc("DELETE /api/settings/api-key", s.requireAuth(s.handleDeleteAPIKey))
 	mux.HandleFunc("POST /api/provider/validate", s.requireAuth(s.handleValidateProvider))
 	mux.HandleFunc("POST /api/tts", s.requireAuth(s.handleTTS))
 
@@ -215,7 +248,12 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
-	res, err := s.provider.SynthesizeSpeech(ctx, req.Text, req.Voice, req.Model)
+	prov := s.providerForRequest(r)
+	if !prov.IsConfigured() {
+		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured. Add your key in Settings.")
+		return
+	}
+	res, err := prov.SynthesizeSpeech(ctx, req.Text, req.Voice, req.Model)
 	uid := s.userIDPtr(r)
 	if err != nil {
 		var convPtr *string
@@ -225,7 +263,7 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.db.Pool.Exec(context.Background(), `
 			INSERT INTO api_usage (user_id, conversation_id, provider, model, status, error_message)
 			VALUES ($1, $2, 'gemini', $3, 'error', $4)
-		`, uid, convPtr, s.provider.DefaultTTSModel(), err.Error())
+		`, uid, convPtr, prov.DefaultTTSModel(), err.Error())
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -253,29 +291,149 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	models, err := s.provider.ListModels(ctx)
+	prov := s.provider
+	if s.authEnabled() {
+		if token := auth.ExtractBearerOrQuery(r); token != "" {
+			if u, err := s.verifier.VerifyToken(ctx, token); err == nil && u != nil {
+				prov = s.ResolveProviderForUser(ctx, u.ID)
+			}
+		}
+	}
+	models, err := prov.ListModels(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models":           models,
-		"default_model":    s.provider.DefaultModel(),
-		"default_tts_model": s.provider.DefaultTTSModel(),
+		"models":            models,
+		"default_model":     prov.DefaultModel(),
+		"default_tts_model": prov.DefaultTTSModel(),
 	})
 }
 
 func (s *Server) handleValidateProvider(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.provider.ValidateConnection(ctx); err != nil {
+	prov := s.providerForRequest(r)
+	if err := prov.ValidateConnection(ctx); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"valid": true,
-		"model": s.provider.DefaultModel(),
+		"model": prov.DefaultModel(),
 	})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	userID := "local"
+	if u != nil && u.ID != "" {
+		userID = u.ID
+	}
+	var preview, prefModel, prefTTS string
+	err := s.db.Pool.QueryRow(r.Context(), `
+		SELECT key_preview, preferred_model, preferred_tts_model FROM user_settings WHERE user_id = $1
+	`, userID).Scan(&preview, &prefModel, &prefTTS)
+	hasCustom := err == nil && preview != ""
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_custom_key":      hasCustom,
+		"key_preview":         preview,
+		"preferred_model":     prefModel,
+		"preferred_tts_model": prefTTS,
+		"platform_configured": s.provider.IsConfigured(),
+		"email_alerts_ready":  s.notifier != nil && s.notifier.Enabled(),
+	})
+}
+
+func (s *Server) handleSaveAPIKey(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	key := strings.TrimSpace(req.APIKey)
+	if len(key) < 12 {
+		writeError(w, http.StatusBadRequest, "Please enter a valid Gemini API key.")
+		return
+	}
+	u := auth.UserFromContext(r.Context())
+	userID := "local"
+	if u != nil && u.ID != "" {
+		userID = u.ID
+	}
+	encrypted, err := s.cipher.Encrypt(key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to encrypt API key.")
+		return
+	}
+	preview := crypto.MaskAPIKey(key)
+	_, err = s.db.Pool.Exec(r.Context(), `
+		INSERT INTO user_settings (user_id, encrypted_gemini_key, key_preview, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (user_id)
+		DO UPDATE SET encrypted_gemini_key = EXCLUDED.encrypted_gemini_key, key_preview = EXCLUDED.key_preview, updated_at = NOW()
+	`, userID, encrypted, preview)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to save API key.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_custom_key": true,
+		"key_preview":    preview,
+	})
+}
+
+func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	userID := "local"
+	if u != nil && u.ID != "" {
+		userID = u.ID
+	}
+	_, _ = s.db.Pool.Exec(r.Context(), `
+		UPDATE user_settings SET encrypted_gemini_key = '', key_preview = '', updated_at = NOW() WHERE user_id = $1
+	`, userID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_custom_key": false,
+		"key_preview":    "",
+	})
+}
+
+func (s *Server) handleAuthNotify(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	if u == nil || u.Email == "" {
+		writeJSON(w, http.StatusOK, map[string]bool{"sent": false})
+		return
+	}
+	var req struct {
+		Event string `json:"event"` // "signed up" or "signed in"
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	event := strings.TrimSpace(req.Event)
+	if event == "" {
+		event = "signed up"
+	}
+
+	// Track known users in `users` table so we always notify once for truly new users
+	tag, err := s.db.Pool.Exec(r.Context(), `
+		INSERT INTO users (email, name) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING
+	`, u.Email, u.Name)
+	isNew := err == nil && tag.RowsAffected() > 0
+
+	if isNew || event == "signed up" {
+		go func(name, email, ev string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := s.notifier.SendNewUserAlert(ctx, name, email, ev); err != nil {
+				fmt.Printf("new user email alert error: %v\n", err)
+			}
+		}(u.Name, u.Email, event)
+		writeJSON(w, http.StatusOK, map[string]any{"sent": s.notifier.Enabled(), "is_new": isNew})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sent": false, "is_new": false})
 }
 
 func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request) {
@@ -605,7 +763,7 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 	`, id, req.MaxRounds, req.MaxOutputTokens, req.ResponseTimeoutSec, req.AutoContinue, req.EnableSummary, req.StopOnAgreement, req.AllowHumanIntervene, req.MaxRequests)
 
-	if req.AutoStart && s.provider.IsConfigured() {
+	if req.AutoStart && s.providerForRequest(r).IsConfigured() {
 		_ = s.orch.Start(id)
 	}
 
@@ -701,8 +859,8 @@ func (s *Server) handleStartConversation(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "conversation not found")
 		return
 	}
-	if !s.provider.IsConfigured() {
-		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured. Set it in backend/.env and restart the backend.")
+	if !s.providerForRequest(r).IsConfigured() {
+		writeError(w, http.StatusBadRequest, "GEMINI_API_KEY is not configured. Add your key in Settings.")
 		return
 	}
 	if err := s.orch.Start(id); err != nil {

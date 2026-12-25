@@ -1,7 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CheckCircle2, KeyRound, Loader2, Shield } from "lucide-react";
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Lock,
+  Shield,
+  Trash2,
+} from "lucide-react";
 import { api } from "@/lib/api";
 import type { SystemStatus } from "@/lib/types";
 import { useTheme } from "@/components/ThemeProvider";
@@ -9,19 +18,92 @@ import { useTheme } from "@/components/ThemeProvider";
 export default function SettingsPage() {
   const { theme, toggleTheme } = useTheme();
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [hasCustomKey, setHasCustomKey] = useState(false);
+  const [keyPreview, setKeyPreview] = useState("");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyMsg, setKeyMsg] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
+
   const [checking, setChecking] = useState(false);
   const [checkMsg, setCheckMsg] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadSettings = () => {
     api.getStatus().then(setStatus).catch(() => setStatus(null));
+    api
+      .getSettings()
+      .then((s) => {
+        setHasCustomKey(s.has_custom_key);
+        setKeyPreview(s.key_preview);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadSettings();
   }, []);
+
+  const handleSaveKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!apiKeyInput.trim()) return;
+    setSavingKey(true);
+    setKeyMsg(null);
+    try {
+      const res = await api.saveAPIKey(apiKeyInput.trim());
+      setHasCustomKey(res.has_custom_key);
+      setKeyPreview(res.key_preview);
+      setApiKeyInput("");
+      setKeyMsg({
+        type: "ok",
+        text: `Custom Gemini API key saved & encrypted (${res.key_preview}). All your chats and voice calls will now use your key.`,
+      });
+    } catch (err) {
+      setKeyMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to save key",
+      });
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleRemoveKey = async () => {
+    if (!confirm("Remove your custom Gemini API key and use the platform default?")) {
+      return;
+    }
+    setSavingKey(true);
+    setKeyMsg(null);
+    try {
+      await api.deleteAPIKey();
+      setHasCustomKey(false);
+      setKeyPreview("");
+      setKeyMsg({
+        type: "ok",
+        text: "Custom API key removed. Switched back to platform default key.",
+      });
+    } catch (err) {
+      setKeyMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to remove key",
+      });
+    } finally {
+      setSavingKey(false);
+    }
+  };
 
   const handleTest = async () => {
     setChecking(true);
     setCheckMsg(null);
     try {
       const res = await api.validateProvider();
-      setCheckMsg(`Connection verified successfully using ${res.model}.`);
+      setCheckMsg(
+        `Connection verified successfully using ${res.model} (${
+          hasCustomKey ? "your custom key" : "platform default key"
+        }).`
+      );
     } catch (err) {
       setCheckMsg(err instanceof Error ? err.message : "Validation failed");
     } finally {
@@ -34,10 +116,11 @@ export default function SettingsPage() {
       <div>
         <h2 className="text-xl font-bold">Settings</h2>
         <p className="text-sm text-muted">
-          Manage appearance, Gemini API connectivity, and security status.
+          Manage appearance, your own Gemini API key, and security status.
         </p>
       </div>
 
+      {/* Appearance */}
       <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
         <div className="flex items-center justify-between">
           <div>
@@ -55,18 +138,116 @@ export default function SettingsPage() {
         </div>
       </div>
 
+      {/* Custom Per-User API Key */}
       <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <KeyRound className="h-4 w-4 text-accent" /> AI Provider Status (Google
-          Gemini)
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <KeyRound className="h-4 w-4 text-accent" /> Your Custom Gemini API
+            Key
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              hasCustomKey
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                : "border-border bg-surface-2 text-muted"
+            }`}
+          >
+            <Lock className="h-3 w-3" />
+            {hasCustomKey
+              ? `Active: ${keyPreview}`
+              : "Using platform default key"}
+          </span>
+        </div>
+
+        <p className="text-xs text-muted">
+          Optional: Paste your own free Gemini API key from{" "}
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="text-accent hover:underline"
+          >
+            Google AI Studio
+          </a>{" "}
+          so all your debates, chats, and voice calls run on your own quota.
+          Your key is encrypted with <strong>AES-256-GCM</strong> before storing
+          and is never sent back to the browser.
+        </p>
+
+        <form onSubmit={handleSaveKey} className="flex flex-col gap-3 sm:flex-row">
+          <div className="relative flex-1">
+            <input
+              type={showKey ? "text" : "password"}
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder={
+                hasCustomKey
+                  ? "Enter a new key to replace your saved key..."
+                  : "AIzaSy..."
+              }
+              autoComplete="off"
+              className="w-full rounded-lg border border-border bg-surface-2 px-3.5 py-2.5 pr-10 text-sm outline-none focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={() => setShowKey((s) => !s)}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-text"
+              aria-label="Toggle visibility"
+            >
+              {showKey ? (
+                <EyeOff className="h-4 w-4" />
+              ) : (
+                <Eye className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+          <button
+            type="submit"
+            disabled={savingKey || !apiKeyInput.trim()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 px-4 py-2.5 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-40"
+          >
+            {savingKey && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Save Custom Key
+          </button>
+          {hasCustomKey && (
+            <button
+              type="button"
+              onClick={handleRemoveKey}
+              disabled={savingKey}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Remove
+            </button>
+          )}
+        </form>
+
+        {keyMsg && (
+          <div
+            className={`rounded-lg border p-3 text-xs ${
+              keyMsg.type === "ok"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+            }`}
+          >
+            {keyMsg.text}
+          </div>
+        )}
+      </div>
+
+      {/* AI Provider Status */}
+      <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
+        <div className="text-sm font-semibold">
+          Connection Check (Google Gemini)
         </div>
         <div className="grid gap-3 text-xs sm:grid-cols-2">
           <div className="rounded-lg bg-surface-2 p-3">
-            <div className="text-muted">API Key Status</div>
+            <div className="text-muted">Active Key Source</div>
             <div className="mt-1 font-semibold">
-              {status?.gemini_configured
-                ? "Configured in backend/.env"
-                : "Missing — add to backend/.env"}
+              {hasCustomKey
+                ? `Custom Key (${keyPreview})`
+                : status?.gemini_configured
+                  ? "Platform default (backend/.env)"
+                  : "Not configured — add your key above"}
             </div>
           </div>
           <div className="rounded-lg bg-surface-2 p-3">
@@ -91,14 +272,16 @@ export default function SettingsPage() {
         {checkMsg && <p className="text-xs text-muted">{checkMsg}</p>}
       </div>
 
+      {/* Security */}
       <div className="rounded-2xl border border-border bg-surface p-6 space-y-2">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Shield className="h-4 w-4 text-emerald-400" /> Security
         </div>
         <p className="text-xs text-muted">
-          Your <code>GEMINI_API_KEY</code> is read exclusively on the Go backend
-          from <code>backend/.env</code>. It is never exposed in frontend code,
-          API responses, or git commits (listed in <code>.gitignore</code>).
+          Both the platform <code>GEMINI_API_KEY</code> and per-user custom keys
+          are used exclusively on the Go backend. Custom keys are encrypted at
+          rest with <strong>AES-256-GCM</strong> and are never returned in API
+          responses.
         </p>
       </div>
     </div>

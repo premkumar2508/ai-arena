@@ -15,6 +15,14 @@ type Config struct {
 	GeminiTTSModel  string
 	NeonAuthBaseURL string
 	NeonAuthJWKSURL string
+	EncryptionKey   string
+	NotifyEmail     string
+	SMTPHost        string
+	SMTPPort        string
+	SMTPUser        string
+	SMTPPass        string
+	ResendAPIKey    string
+	ResendFrom      string
 	CORSOrigin      string
 }
 
@@ -28,6 +36,14 @@ func Load() *Config {
 		GeminiTTSModel:  getEnv("GEMINI_TTS_MODEL", "gemini-4-live"),
 		NeonAuthBaseURL: strings.TrimSpace(os.Getenv("NEON_AUTH_BASE_URL")),
 		NeonAuthJWKSURL: strings.TrimSpace(os.Getenv("NEON_AUTH_JWKS_URL")),
+		EncryptionKey:   getEnv("ENCRYPTION_KEY", getEnv("NEON_AUTH_JWKS_URL", getEnv("GEMINI_API_KEY", "ai-arena-local-dev-secret"))),
+		NotifyEmail:     getEnv("NOTIFY_EMAIL", "premai2504@gmail.com"),
+		SMTPHost:        getEnv("SMTP_HOST", "smtp.gmail.com"),
+		SMTPPort:        getEnv("SMTP_PORT", "587"),
+		SMTPUser:        strings.TrimSpace(os.Getenv("SMTP_USER")),
+		SMTPPass:        strings.TrimSpace(os.Getenv("SMTP_PASS")),
+		ResendAPIKey:    strings.TrimSpace(os.Getenv("RESEND_API_KEY")),
+		ResendFrom:      getEnv("RESEND_FROM", "AI ARENA <onboarding@resend.dev>"),
 		CORSOrigin:      getEnv("CORS_ORIGIN", "http://localhost:3000"),
 	}
 }

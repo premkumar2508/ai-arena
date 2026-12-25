@@ -14,10 +14,7 @@ export const WS_BASE =
   process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8080";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const token =
-    path === "/api/status" || path === "/api/models"
-      ? null
-      : await getAuthToken();
+  const token = path === "/api/status" ? null : await getAuthToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
@@ -57,6 +54,33 @@ export const api = {
     req<{ valid: boolean; model: string }>("/api/provider/validate", {
       method: "POST",
     }),
+  getSettings: () =>
+    req<{
+      has_custom_key: boolean;
+      key_preview: string;
+      preferred_model: string;
+      preferred_tts_model: string;
+      platform_configured: boolean;
+      email_alerts_ready: boolean;
+    }>("/api/settings"),
+  saveAPIKey: (apiKey: string) =>
+    req<{ has_custom_key: boolean; key_preview: string }>(
+      "/api/settings/api-key",
+      {
+        method: "PUT",
+        body: JSON.stringify({ api_key: apiKey }),
+      }
+    ),
+  deleteAPIKey: () =>
+    req<{ has_custom_key: boolean; key_preview: string }>(
+      "/api/settings/api-key",
+      { method: "DELETE" }
+    ),
+  notifyAuthEvent: (event: "signed up" | "signed in") =>
+    req<{ sent: boolean; is_new?: boolean }>("/api/auth/notify", {
+      method: "POST",
+      body: JSON.stringify({ event }),
+    }).catch(() => ({ sent: false })),
   getStats: () => req<DashboardStats>("/api/dashboard/stats"),
   getAnalytics: () =>
     req<{ summary: DashboardStats; recent_usage: APIUsage[]; model: string }>(

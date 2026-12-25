@@ -27,7 +27,12 @@ async function proxy(
   if (cookie) headers.set("cookie", cookie);
   const authorization = req.headers.get("authorization");
   if (authorization) headers.set("authorization", authorization);
-  headers.set("origin", req.nextUrl.origin);
+  const origin =
+    req.headers.get("origin") ||
+    (req.headers.get("x-forwarded-host")
+      ? `${req.headers.get("x-forwarded-proto") || "https"}://${req.headers.get("x-forwarded-host")}`
+      : req.nextUrl.origin);
+  headers.set("origin", origin);
 
   const init: RequestInit = {
     method: req.method,

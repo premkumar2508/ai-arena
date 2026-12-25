@@ -58,6 +58,14 @@ func (d *Database) Migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_agents_user_id ON agents(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_conversations_user_id ON conversations(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_api_usage_user_id ON api_usage(user_id)`,
+		`CREATE TABLE IF NOT EXISTS user_settings (
+			user_id TEXT PRIMARY KEY,
+			encrypted_gemini_key TEXT NOT NULL DEFAULT '',
+			key_preview TEXT NOT NULL DEFAULT '',
+			preferred_model TEXT NOT NULL DEFAULT '',
+			preferred_tts_model TEXT NOT NULL DEFAULT '',
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
 		`UPDATE agents SET model = 'gemini-3.5-flash-lite' WHERE model IN ('gemini-2.5-flash', 'gemini-2.0-flash')`,
 	}
 	for _, stmt := range alterStmts {

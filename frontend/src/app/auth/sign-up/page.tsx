@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Loader2, Sparkles, UserPlus } from "lucide-react";
 import { signUpEmail } from "@/lib/auth";
+import { api } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
 
 export default function SignUpPage() {
@@ -31,6 +32,7 @@ export default function SignUpPage() {
         return;
       }
       await refreshSession();
+      void api.notifyAuthEvent("signed up");
       router.replace("/");
     } finally {
       setLoading(false);

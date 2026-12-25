@@ -14,9 +14,12 @@ import (
 	"ai-arena/backend/internal/ws"
 )
 
+type ProviderResolver func(ctx context.Context, userID string) ai.Provider
+
 type Orchestrator struct {
 	database *db.Database
 	provider ai.Provider
+	resolve  ProviderResolver
 	hub      *ws.Hub
 
 	mu      sync.Mutex
@@ -30,6 +33,21 @@ func New(database *db.Database, provider ai.Provider, hub *ws.Hub) *Orchestrator
 		hub:      hub,
 		running:  make(map[string]context.CancelFunc),
 	}
+}
+
+func (o *Orchestrator) SetProviderResolver(fn ProviderResolver) {
+	o.resolve = fn
+}
+
+func (o *Orchestrator) providerForConversation(ctx context.Context, convID string) ai.Provider {
+	if o.resolve == nil {
+		return o.provider
+	}
+	var uid *string
+	if err := o.database.Pool.QueryRow(ctx, `SELECT user_id FROM conversations WHERE id = $1`, convID).Scan(&uid); err == nil && uid != nil && *uid != "" {
+		return o.resolve(ctx, *uid)
+	}
+	return o.provider
 }
 
 func (o *Orchestrator) IsRunning(conversationID string) bool {
@@ -284,7 +302,8 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 			maxTokens = 1024
 		}
 
-		resp, err := o.generateWithRetry(reqCtx, ai.GenerateRequest{
+		prov := o.providerForConversation(ctx, convID)
+		resp, err := o.generateWithRetry(reqCtx, prov, ai.GenerateRequest{
 			Model:              activeAgent.Model,
 			SystemInstructions: systemPrompt,
 			Messages:           chatHistory,
@@ -359,10 +378,10 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 	}
 }
 
-func (o *Orchestrator) generateWithRetry(ctx context.Context, req ai.GenerateRequest) (*ai.GenerateResponse, error) {
+func (o *Orchestrator) generateWithRetry(ctx context.Context, prov ai.Provider, req ai.GenerateRequest) (*ai.GenerateResponse, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		resp, err := o.provider.GenerateResponse(ctx, req)
+		resp, err := prov.GenerateResponse(ctx, req)
 		if err == nil {
 			return resp, nil
 		}
@@ -381,7 +400,8 @@ func (o *Orchestrator) generateWithRetry(ctx context.Context, req ai.GenerateReq
 
 func (o *Orchestrator) completeConversation(ctx context.Context, conv *models.Conversation, msgs []models.Message) {
 	summary := ""
-	if conv.Settings != nil && conv.Settings.EnableSummary && len(msgs) > 0 && o.provider.IsConfigured() {
+	prov := o.providerForConversation(ctx, conv.ID)
+	if conv.Settings != nil && conv.Settings.EnableSummary && len(msgs) > 0 && prov.IsConfigured() {
 		var transcript strings.Builder
 		if conv.Mode == "natural_chat" {
 			transcript.WriteString("Mode: Natural blind human-style conversation (neither participant knew they were talking to an AI)\n\n")
@@ -411,8 +431,8 @@ func (o *Orchestrator) completeConversation(ctx context.Context, conv *models.Co
 				"## Overall Observation"
 		}
 		sumCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		resp, err := o.provider.GenerateResponse(sumCtx, ai.GenerateRequest{
-			Model:              o.provider.DefaultModel(),
+		resp, err := prov.GenerateResponse(sumCtx, ai.GenerateRequest{
+			Model:              prov.DefaultModel(),
 			SystemInstructions: sumPrompt,
 			Messages:           []ai.ChatMessage{{Role: "user", Content: transcript.String()}},
 			Temperature:        0.3,

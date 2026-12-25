@@ -12,8 +12,10 @@ import (
 	"ai-arena/backend/internal/ai"
 	"ai-arena/backend/internal/auth"
 	"ai-arena/backend/internal/config"
+	"ai-arena/backend/internal/crypto"
 	"ai-arena/backend/internal/db"
 	"ai-arena/backend/internal/handlers"
+	"ai-arena/backend/internal/notify"
 	"ai-arena/backend/internal/orchestrator"
 	"ai-arena/backend/internal/ws"
 )
@@ -44,7 +46,24 @@ func main() {
 	} else {
 		log.Println("WARNING: NEON_AUTH_JWKS_URL is not set. Running without auth enforcement.")
 	}
-	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	notifier := notify.NewNotifier(notify.EmailConfig{
+		NotifyTo:     cfg.NotifyEmail,
+		SMTPHost:     cfg.SMTPHost,
+		SMTPPort:     cfg.SMTPPort,
+		SMTPUser:     cfg.SMTPUser,
+		SMTPPass:     cfg.SMTPPass,
+		ResendAPIKey: cfg.ResendAPIKey,
+		ResendFrom:   cfg.ResendFrom,
+	})
+	if notifier.Enabled() {
+		log.Printf("New user email alerts enabled -> %s", cfg.NotifyEmail)
+	} else {
+		log.Printf("INFO: Email alerts disabled (set RESEND_API_KEY or SMTP_USER/SMTP_PASS for %s)", cfg.NotifyEmail)
+	}
+
+	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier, cipher, notifier)
+	orch.SetProviderResolver(server.ResolveProviderForUser)
 
 	httpServer := &http.Server{
 		Addr:         ":" + cfg.Port,
