@@ -517,9 +517,18 @@ func curatedGeminiModels() []ModelInfo {
 	}
 }
 
+func hasMethod(methods []string, target string) bool {
+	for _, m := range methods {
+		if strings.EqualFold(m, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyModel(id string, methods []string) string {
 	l := strings.ToLower(id)
-	if strings.Contains(l, "live") {
+	if hasMethod(methods, "bidiGenerateContent") {
 		return "live"
 	}
 	if strings.Contains(l, "tts") {
@@ -527,6 +536,9 @@ func classifyModel(id string, methods []string) string {
 	}
 	if strings.HasPrefix(l, "gemini-4") {
 		return "gemini-4"
+	}
+	if len(methods) == 0 && strings.Contains(l, "live") {
+		return "live"
 	}
 	return "gemini"
 }
@@ -541,10 +553,13 @@ func (g *GeminiProvider) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	}
 	g.mu.RUnlock()
 
-	seen := make(map[string]ModelInfo)
+	curated := make(map[string]ModelInfo)
 	for _, m := range curatedGeminiModels() {
-		seen[m.ID] = m
+		curated[m.ID] = m
 	}
+
+	seen := make(map[string]ModelInfo)
+	fetchedLive := false
 
 	if g.IsConfigured() {
 		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models?key=%s&pageSize=1000", g.apiKey)
@@ -565,29 +580,38 @@ func (g *GeminiProvider) ListModels(ctx context.Context) ([]ModelInfo, error) {
 					if err := json.NewDecoder(resp.Body).Decode(&payload); err == nil {
 						for _, m := range payload.Models {
 							id := strings.TrimPrefix(m.Name, "models/")
-							if !strings.HasPrefix(strings.ToLower(id), "gemini") {
+							lowerID := strings.ToLower(id)
+							if !strings.HasPrefix(lowerID, "gemini") && !strings.HasPrefix(lowerID, "gemma") {
+								continue
+							}
+							if len(m.SupportedGenerationMethods) > 0 &&
+								!hasMethod(m.SupportedGenerationMethods, "generateContent") &&
+								!hasMethod(m.SupportedGenerationMethods, "bidiGenerateContent") {
 								continue
 							}
 							display := strings.TrimSpace(m.DisplayName)
 							if display == "" {
 								display = id
 							}
-							if existing, ok := seen[id]; ok {
-								existing.Methods = m.SupportedGenerationMethods
-								seen[id] = existing
-							} else {
-								seen[id] = ModelInfo{
-									ID:          id,
-									DisplayName: display,
-									Category:    classifyModel(id, m.SupportedGenerationMethods),
-									Methods:     m.SupportedGenerationMethods,
-								}
+							if c, ok := curated[id]; ok && c.DisplayName != "" {
+								display = c.DisplayName
+							}
+							seen[id] = ModelInfo{
+								ID:          id,
+								DisplayName: display,
+								Category:    classifyModel(id, m.SupportedGenerationMethods),
+								Methods:     m.SupportedGenerationMethods,
 							}
 						}
+						fetchedLive = len(seen) > 0
 					}
 				}
 			}
 		}
+	}
+
+	if !fetchedLive {
+		seen = curated
 	}
 
 	result := make([]ModelInfo, 0, len(seen))
