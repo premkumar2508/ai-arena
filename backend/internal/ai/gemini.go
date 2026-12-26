@@ -186,8 +186,28 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 		return nil, err
 	}
 
+	// Native-audio Live models (e.g., gemini-4-live) reject TEXT-only response
+	// modalities (close 1007). Request AUDIO + OutputAudioTranscription directly
+	// to avoid a wasted handshake, and fall back to it for other Live models too.
+	lowerModel := strings.ToLower(model)
+	audioFirst := strings.Contains(lowerModel, "native-audio") || strings.Contains(lowerModel, "gemini-4-live")
+	resp, err := g.runLiveTextSession(ctx, client, req, model, audioFirst)
+	if err != nil && !audioFirst {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "response modalities") || strings.Contains(lowerErr, "1007") {
+			return g.runLiveTextSession(ctx, client, req, model, true)
+		}
+	}
+	return resp, err
+}
+
+func (g *GeminiProvider) runLiveTextSession(ctx context.Context, client *genai.Client, req GenerateRequest, model string, audioMode bool) (*GenerateResponse, error) {
 	liveCfg := &genai.LiveConnectConfig{
 		ResponseModalities: []genai.Modality{genai.ModalityText},
+	}
+	if audioMode {
+		liveCfg.ResponseModalities = []genai.Modality{genai.ModalityAudio}
+		liveCfg.OutputAudioTranscription = &genai.AudioTranscriptionConfig{}
 	}
 	if strings.TrimSpace(req.SystemInstructions) != "" {
 		liveCfg.SystemInstruction = &genai.Content{
@@ -222,12 +242,12 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 		return nil, fmt.Errorf("Gemini Live send (%s): %w", model, err)
 	}
 
-	var out strings.Builder
+	var transcript, textParts strings.Builder
 	inTok, outTok := 0, 0
 	for {
 		msg, err := session.Receive()
 		if err != nil {
-			if out.Len() > 0 {
+			if transcript.Len() > 0 || textParts.Len() > 0 {
 				break
 			}
 			return nil, fmt.Errorf("Gemini Live receive (%s): %w", model, err)
@@ -237,10 +257,13 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 			outTok = int(msg.UsageMetadata.ResponseTokenCount + msg.UsageMetadata.ThoughtsTokenCount)
 		}
 		if msg.ServerContent != nil {
+			if msg.ServerContent.OutputTranscription != nil && msg.ServerContent.OutputTranscription.Text != "" {
+				transcript.WriteString(msg.ServerContent.OutputTranscription.Text)
+			}
 			if msg.ServerContent.ModelTurn != nil {
 				for _, part := range msg.ServerContent.ModelTurn.Parts {
-					if part.Text != "" {
-						out.WriteString(part.Text)
+					if part.Text != "" && !part.Thought {
+						textParts.WriteString(part.Text)
 					}
 				}
 			}
@@ -250,7 +273,10 @@ func (g *GeminiProvider) generateTextViaLiveAPI(ctx context.Context, req Generat
 		}
 	}
 
-	text := strings.TrimSpace(out.String())
+	text := strings.TrimSpace(transcript.String())
+	if text == "" {
+		text = strings.TrimSpace(textParts.String())
+	}
 	if text == "" {
 		return nil, fmt.Errorf("empty text response from Gemini Live model %s", model)
 	}
