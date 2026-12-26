@@ -24,15 +24,16 @@ import (
 )
 
 type Server struct {
-	cfg      *config.Config
-	db       *db.Database
-	provider ai.Provider
-	orch     *orchestrator.Orchestrator
-	hub      *ws.Hub
-	verifier *auth.Verifier
-	cipher   *crypto.Cipher
-	notifier *notify.Notifier
-	upgrader websocket.Upgrader
+	cfg            *config.Config
+	db             *db.Database
+	provider       ai.Provider
+	orch           *orchestrator.Orchestrator
+	hub            *ws.Hub
+	verifier       *auth.Verifier
+	cipher         *crypto.Cipher
+	notifier       *notify.Notifier
+	upgrader       websocket.Upgrader
+	autoResumeWake chan struct{}
 }
 
 func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, orch *orchestrator.Orchestrator, hub *ws.Hub, verifier *auth.Verifier, cipher *crypto.Cipher, notifier *notify.Notifier) *Server {
@@ -48,7 +49,23 @@ func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, 
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
+		autoResumeWake: make(chan struct{}, 1),
 	}
+}
+
+func (s *Server) NotifyAutoResumeScheduled() {
+	select {
+	case s.autoResumeWake <- struct{}{}:
+	default:
+	}
+}
+
+func truncateError(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return strings.TrimSpace(s)
+	}
+	return string(r[:max])
 }
 
 func (s *Server) ResolveProviderForUser(ctx context.Context, userID string) ai.Provider {
@@ -359,7 +376,7 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.db.Pool.Exec(context.Background(), `
 			INSERT INTO api_usage (user_id, conversation_id, provider, model, status, error_message)
 			VALUES ($1, $2, 'gemini', $3, 'error', $4)
-		`, uid, convPtr, ttsModel, err.Error())
+		`, uid, convPtr, ttsModel, truncateError(err.Error(), 300))
 		if l := strings.ToLower(err.Error()); strings.Contains(l, "429") || strings.Contains(l, "quota") || strings.Contains(l, "rate limit") || strings.Contains(l, "resource_exhausted") {
 			uidStr := ""
 			if uid != nil {
@@ -1015,8 +1032,8 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "title, agents, and topic (unless mode is natural_chat) are required")
 		return
 	}
-	if req.MaxRounds <= 0 {
-		req.MaxRounds = 6
+	if req.MaxRounds < 0 {
+		req.MaxRounds = 0
 	}
 	if req.MaxRounds > 25 {
 		req.MaxRounds = 25
@@ -1039,20 +1056,27 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	if req.ResponseTimeoutSec > 120 {
 		req.ResponseTimeoutSec = 120
 	}
-	if req.MaxRequests <= 0 {
-		req.MaxRequests = 30
-	}
-	if req.MaxRequests > 60 {
-		req.MaxRequests = 60
+	if req.MaxRounds == 0 {
+		// Unlimited rounds mode: no artificial request cap; stops only on real quota/manual stop
+		req.MaxRequests = 0
+		req.AutoContinue = true
+	} else {
+		if req.MaxRequests <= 0 {
+			req.MaxRequests = 30
+		}
+		if req.MaxRequests > 60 {
+			req.MaxRequests = 60
+		}
 	}
 
 	uid := s.userIDPtr(r)
+	autoResumeEnabled := req.MaxRounds == 0
 	var id string
 	err := s.db.Pool.QueryRow(r.Context(), `
-		INSERT INTO conversations (user_id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn)
-		VALUES ($1, $2, $3, $4, 'idle', $5, $6, 0, $7, 'A')
+		INSERT INTO conversations (user_id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn, auto_resume_enabled)
+		VALUES ($1, $2, $3, $4, 'idle', $5, $6, 0, $7, 'A', $8)
 		RETURNING id
-	`, uid, req.Title, req.Topic, req.Mode, req.AgentAID, req.AgentBID, req.MaxRounds).Scan(&id)
+	`, uid, req.Title, req.Topic, req.Mode, req.AgentAID, req.AgentBID, req.MaxRounds, autoResumeEnabled).Scan(&id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1079,11 +1103,11 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	var c models.Conversation
 	err := s.db.Pool.QueryRow(ctx, `
-		SELECT id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn, summary, error_message, created_at, updated_at
+		SELECT id, title, topic, mode, status, agent_a_id, agent_b_id, current_round, max_rounds, current_turn, summary, error_message, auto_resume_enabled, auto_resume_after, created_at, updated_at
 		FROM conversations WHERE id = $1
 	`, id).Scan(
 		&c.ID, &c.Title, &c.Topic, &c.Mode, &c.Status, &c.AgentAID, &c.AgentBID,
-		&c.CurrentRound, &c.MaxRounds, &c.CurrentTurn, &c.Summary, &c.ErrorMessage, &c.CreatedAt, &c.UpdatedAt,
+		&c.CurrentRound, &c.MaxRounds, &c.CurrentTurn, &c.Summary, &c.ErrorMessage, &c.AutoResumeEnabled, &c.AutoResumeAfter, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "conversation not found")
@@ -1433,6 +1457,131 @@ func (s *Server) StartDailyUsageReporter(ctx context.Context) {
 				fmt.Printf("daily usage report error: %v\n", err)
 			}
 			cancel()
+		}
+	}
+}
+
+// StartAutoResumeScheduler sleeps without querying PostgreSQL while idle so Neon
+// can scale to zero. It checks once on startup, wakes immediately when a
+// conversation is scheduled for auto-resume, and sleeps until the earliest due time.
+func (s *Server) StartAutoResumeScheduler(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			fmt.Printf("auto-resume scheduler panic recovered: %v\n", rec)
+		}
+	}()
+
+	consecutiveErrs := 0
+	for {
+		s.resumeDueConversations(ctx)
+		nextAt, err := s.nextAutoResumeTime(ctx)
+		if err != nil {
+			consecutiveErrs++
+			fmt.Printf("auto-resume check error (%d/3): %v\n", consecutiveErrs, err)
+			if consecutiveErrs < 3 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.autoResumeWake:
+				case <-time.After(10 * time.Second):
+				}
+				continue
+			}
+			// Back off silently until a new quota pause wakes us.
+			consecutiveErrs = 0
+		} else {
+			consecutiveErrs = 0
+		}
+
+		if nextAt == nil {
+			// Nothing pending: wait silently until a quota pause schedules a resume.
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.autoResumeWake:
+			}
+			continue
+		}
+
+		wait := time.Until(*nextAt)
+		if wait <= 0 {
+			wait = 1 * time.Second
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-s.autoResumeWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Server) nextAutoResumeTime(ctx context.Context) (*time.Time, error) {
+	var nextAt *time.Time
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT MIN(auto_resume_after)
+		FROM conversations
+		WHERE status = 'paused'
+		  AND auto_resume_enabled = TRUE
+		  AND auto_resume_after IS NOT NULL
+	`).Scan(&nextAt)
+	if err != nil {
+		return nil, err
+	}
+	return nextAt, nil
+}
+
+func (s *Server) resumeDueConversations(ctx context.Context) {
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT c.id, c.title, a.model, b.model
+		FROM conversations c
+		JOIN agents a ON a.id = c.agent_a_id
+		JOIN agents b ON b.id = c.agent_b_id
+		WHERE c.status = 'paused'
+		  AND c.auto_resume_enabled = TRUE
+		  AND c.auto_resume_after IS NOT NULL
+		  AND c.auto_resume_after <= NOW()
+	`)
+	if err != nil {
+		return
+	}
+	type dueConv struct {
+		id, title, modelA, modelB string
+	}
+	var list []dueConv
+	for rows.Next() {
+		var d dueConv
+		if err := rows.Scan(&d.id, &d.title, &d.modelA, &d.modelB); err == nil {
+			list = append(list, d)
+		}
+	}
+	rows.Close()
+
+	for _, d := range list {
+		// Clear auto_resume_after first so we don't double-trigger on the next tick
+		_, _ = s.db.Pool.Exec(ctx, `UPDATE conversations SET auto_resume_after = NULL WHERE id = $1`, d.id)
+
+		// Send email BEFORE restarting the conversation
+		if s.notifier != nil && s.notifier.Enabled() {
+			eCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			modelsLabel := fmt.Sprintf("%s vs %s", d.modelA, d.modelB)
+			if err := s.notifier.SendAutoResumeAlert(eCtx, d.title, d.id, time.Now().UTC().Format("2006-01-02 15:04 UTC"), modelsLabel); err != nil {
+				fmt.Printf("auto-resume email error [%s]: %v\n", d.id, err)
+			}
+			cancel()
+		}
+
+		// Restart the conversation autonomously
+		if err := s.orch.Start(d.id); err != nil {
+			fmt.Printf("auto-resume start error [%s]: %v\n", d.id, err)
 		}
 	}
 }

@@ -43,6 +43,8 @@ export interface Conversation {
   current_turn: string;
   summary?: string;
   error_message?: string;
+  auto_resume_enabled?: boolean;
+  auto_resume_after?: string | null;
   message_count: number;
   input_tokens: number;
   output_tokens: number;

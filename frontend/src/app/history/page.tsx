@@ -99,7 +99,7 @@ export default function HistoryPage() {
                     <StatusBadge status={c.status} />
                   </td>
                   <td className="px-4 py-3 text-xs text-muted">
-                    {c.current_round}/{c.max_rounds}
+                    {c.current_round}/{c.max_rounds === 0 ? "∞" : c.max_rounds}
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-2">

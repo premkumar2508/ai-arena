@@ -22,8 +22,10 @@ func Connect(ctx context.Context, databaseURL string) (*Database, error) {
 		return nil, fmt.Errorf("invalid DATABASE_URL: %w", err)
 	}
 	cfg.MaxConns = 15
-	cfg.MinConns = 2
+	cfg.MinConns = 0
+	cfg.MaxConnIdleTime = 2 * time.Minute
 	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.HealthCheckPeriod = 15 * time.Minute
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -72,6 +74,8 @@ func (d *Database) Migrate(ctx context.Context) error {
 		`ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS openrouter_key_preview TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_token TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS auto_resume_after TIMESTAMPTZ`,
+		`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS auto_resume_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS model_limits (
 			model TEXT PRIMARY KEY,
 			display_name TEXT NOT NULL DEFAULT '',
@@ -115,6 +119,13 @@ func (d *Database) Migrate(ctx context.Context) error {
 		ON CONFLICT (model) DO NOTHING`,
 		`UPDATE model_limits SET rpm_limit = -1, rpd_limit = -1 WHERE model = 'gemini-4-live' AND rpm_limit = 5 AND rpd_limit = 20`,
 		`UPDATE agents SET model = 'gemini-3.5-flash-lite' WHERE model IN ('gemini-2.5-flash', 'gemini-2.0-flash')`,
+		// Maximize PostgreSQL TOAST compression on large text columns
+		`ALTER TABLE messages ALTER COLUMN content SET STORAGE EXTENDED`,
+		`ALTER TABLE conversations ALTER COLUMN summary SET STORAGE EXTENDED`,
+		`ALTER TABLE conversations ALTER COLUMN topic SET STORAGE EXTENDED`,
+		// Startup housekeeping: prune stale events and cap verbose error strings
+		`DELETE FROM conversation_events WHERE created_at < NOW() - INTERVAL '30 days'`,
+		`UPDATE api_usage SET error_message = LEFT(error_message, 300) WHERE length(error_message) > 300`,
 	}
 	for _, stmt := range alterStmts {
 		if _, err := d.Pool.Exec(ctx, stmt); err != nil {

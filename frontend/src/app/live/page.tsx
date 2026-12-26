@@ -56,7 +56,8 @@ export default function LiveConversationsPage() {
               <p className="mt-2 line-clamp-2 text-xs text-muted">{c.topic}</p>
               <div className="mt-4 flex items-center justify-between text-xs text-muted">
                 <span>
-                  Round {c.current_round}/{c.max_rounds}
+                  Round {c.current_round}/
+                  {c.max_rounds === 0 ? "∞" : c.max_rounds}
                 </span>
                 <Link
                   href={`/conversations/${c.id}`}

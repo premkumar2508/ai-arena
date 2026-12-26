@@ -185,7 +185,8 @@ export default function DashboardPage() {
 
                 <div className="mt-4 flex items-center justify-between border-t border-border pt-3 text-xs text-muted">
                   <span>
-                    Round {c.current_round} / {c.max_rounds} · {c.message_count}{" "}
+                    Round {c.current_round} /{" "}
+                    {c.max_rounds === 0 ? "∞" : c.max_rounds} · {c.message_count}{" "}
                     msgs
                   </span>
                   <Link

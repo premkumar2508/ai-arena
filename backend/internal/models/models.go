@@ -43,11 +43,13 @@ type Conversation struct {
 	AgentBID     string                `json:"agent_b_id"`
 	AgentA       *Agent                `json:"agent_a,omitempty"`
 	AgentB       *Agent                `json:"agent_b,omitempty"`
-	CurrentRound int                   `json:"current_round"`
-	MaxRounds    int                   `json:"max_rounds"`
-	CurrentTurn  string                `json:"current_turn"` // "A", "B", or ""
-	Summary      string                `json:"summary,omitempty"`
-	ErrorMessage string                `json:"error_message,omitempty"`
+	CurrentRound      int                   `json:"current_round"`
+	MaxRounds         int                   `json:"max_rounds"`
+	CurrentTurn       string                `json:"current_turn"` // "A", "B", or ""
+	Summary           string                `json:"summary,omitempty"`
+	ErrorMessage      string                `json:"error_message,omitempty"`
+	AutoResumeEnabled bool                  `json:"auto_resume_enabled"`
+	AutoResumeAfter   *time.Time            `json:"auto_resume_after,omitempty"`
 	MessageCount int                   `json:"message_count"`
 	InputTokens  int                   `json:"input_tokens"`
 	OutputTokens int                   `json:"output_tokens"`

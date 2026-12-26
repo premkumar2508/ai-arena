@@ -73,6 +73,7 @@ func main() {
 	server := handlers.NewServer(cfg, database, provider, orch, hub, verifier, cipher, notifier)
 	orch.SetProviderResolver(server.ResolveProviderForUser)
 	orch.SetQuotaAlertHandler(server.AlertQuotaExceeded)
+	orch.SetAutoResumeHandler(server.NotifyAutoResumeScheduled)
 
 	handler := middleware.Recover(
 		middleware.SecurityHeaders(
@@ -95,6 +96,7 @@ func main() {
 
 	reportCtx, reportCancel := context.WithCancel(context.Background())
 	defer reportCancel()
+	go server.StartAutoResumeScheduler(reportCtx)
 	if notifier.Enabled() {
 		go server.StartDailyUsageReporter(reportCtx)
 		log.Printf("Daily usage report scheduled at %02d:00 UTC -> %s (limit %d req/day)", cfg.DailyReportHourUTC, cfg.NotifyEmail, cfg.DailyRequestLimit)

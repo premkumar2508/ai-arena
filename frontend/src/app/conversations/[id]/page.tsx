@@ -679,7 +679,8 @@ export default function LiveConversationRoomPage() {
             <div className="rounded-lg bg-surface-2 p-3">
               <div className="text-[11px] text-muted">Round</div>
               <div className="mt-1 text-lg font-bold">
-                {conv.current_round} / {conv.max_rounds}
+                {conv.current_round} /{" "}
+                {conv.max_rounds === 0 ? "∞" : conv.max_rounds}
               </div>
             </div>
             <div className="rounded-lg bg-surface-2 p-3">
@@ -707,6 +708,13 @@ export default function LiveConversationRoomPage() {
                 {conv.mode.replace("_", " ")}
               </span>
             </div>
+            {conv.max_rounds === 0 && (
+              <div className="rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1.5 text-[11px] text-blue-300">
+                {conv.auto_resume_after
+                  ? `Auto-resumes after ${new Date(conv.auto_resume_after).toLocaleString()}`
+                  : "∞ Unlimited · auto-resumes after quota reset"}
+              </div>
+            )}
           </div>
 
           <div className="space-y-2 border-t border-border pt-3">

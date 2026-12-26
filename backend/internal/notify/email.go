@@ -263,3 +263,35 @@ func (n *Notifier) SendQuotaExceededAlert(ctx context.Context, userLabel, model,
 	}
 	return n.sendViaSMTP(subject, textBody)
 }
+
+// SendAutoResumeAlert emails the admin right before an unlimited-round conversation
+// automatically restarts after the daily quota reset.
+func (n *Notifier) SendAutoResumeAlert(ctx context.Context, title, convID, resumeTime, modelsLabel string) error {
+	if !n.Enabled() {
+		log.Printf("auto-resume email skipped (no email provider configured) for %s", title)
+		return nil
+	}
+	subject := fmt.Sprintf("AI ARENA: Quota Reset — Resuming \"%s\"", title)
+	textBody := fmt.Sprintf(
+		"Quota Reset Notification\n\nThe daily quota window has reset and AI ARENA is about to automatically resume your unlimited conversation:\n\nConversation: %s\nModels:       %s\nResuming At:  %s\n\n— AI ARENA",
+		title, modelsLabel, resumeTime,
+	)
+	htmlBody := fmt.Sprintf(`
+<div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;background:#0f1420;color:#f1f5f9;padding:26px;border-radius:16px;border:1px solid #065f46;">
+  <div style="display:inline-block;padding:4px 12px;border-radius:999px;background:#10b98122;color:#34d399;font-size:11px;font-weight:600;margin-bottom:12px;">QUOTA RESET · AUTO-RESUMING</div>
+  <h2 style="margin:0 0 8px;color:#ffffff;font-size:19px;">Conversation Starting Again</h2>
+  <p style="margin:0 0 18px;color:#94a3b8;font-size:13px;">The daily quota has reset. AI ARENA is automatically resuming your unlimited conversation now.</p>
+  <div style="background:#151c2c;padding:16px;border-radius:12px;font-size:13px;line-height:1.8;">
+    <div><strong style="color:#94a3b8;">Conversation:</strong> %s</div>
+    <div><strong style="color:#94a3b8;">Models:</strong> <span style="color:#93c5fd;">%s</span></div>
+    <div><strong style="color:#94a3b8;">Resuming At:</strong> %s</div>
+    <div><strong style="color:#94a3b8;">ID:</strong> <code>%s</code></div>
+  </div>
+  <p style="margin:16px 0 0;color:#64748b;font-size:11px;">Open AI ARENA anytime to watch live, pause, or stop this conversation.</p>
+</div>`, title, modelsLabel, resumeTime, convID)
+
+	if n.cfg.ResendAPIKey != "" {
+		return n.sendViaResend(ctx, subject, textBody, htmlBody)
+	}
+	return n.sendViaSMTP(subject, textBody)
+}

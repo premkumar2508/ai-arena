@@ -449,7 +449,7 @@ function VoiceCallStudioInner() {
         auto_continue: true,
         enable_summary: true,
         allow_human_intervene: true,
-        max_requests: maxRounds * 2 + 4,
+        max_requests: maxRounds === 0 ? 0 : maxRounds * 2 + 4,
         auto_start: true,
       });
       setSelectedConvId(res.id);
@@ -703,7 +703,8 @@ function VoiceCallStudioInner() {
           </div>
           {activeConv && (
             <span className="text-xs text-slate-400">
-              Round {activeConv.current_round} / {activeConv.max_rounds}
+              Round {activeConv.current_round} /{" "}
+              {activeConv.max_rounds === 0 ? "∞" : activeConv.max_rounds}
             </span>
           )}
         </div>
@@ -1043,6 +1044,7 @@ function VoiceCallStudioInner() {
                     {r} rounds
                   </option>
                 ))}
+                <option value={0}>∞ Unlimited</option>
               </select>
             </div>
           </div>

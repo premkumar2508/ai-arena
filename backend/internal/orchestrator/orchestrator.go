@@ -16,13 +16,15 @@ import (
 
 type ProviderResolver func(ctx context.Context, userID string) ai.Provider
 type QuotaAlertFunc func(userID, model, reason string)
+type AutoResumeNotifyFunc func()
 
 type Orchestrator struct {
-	database   *db.Database
-	provider   ai.Provider
-	resolve    ProviderResolver
-	quotaAlert QuotaAlertFunc
-	hub        *ws.Hub
+	database         *db.Database
+	provider         ai.Provider
+	resolve          ProviderResolver
+	quotaAlert       QuotaAlertFunc
+	onAutoResumeSet  AutoResumeNotifyFunc
+	hub              *ws.Hub
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -43,6 +45,10 @@ func (o *Orchestrator) SetProviderResolver(fn ProviderResolver) {
 
 func (o *Orchestrator) SetQuotaAlertHandler(fn QuotaAlertFunc) {
 	o.quotaAlert = fn
+}
+
+func (o *Orchestrator) SetAutoResumeHandler(fn AutoResumeNotifyFunc) {
+	o.onAutoResumeSet = fn
 }
 
 func (o *Orchestrator) notifyQuota(convID, model, reason string) {
@@ -83,7 +89,7 @@ func (o *Orchestrator) Start(conversationID string) error {
 	o.mu.Unlock()
 
 	if _, err := o.database.Pool.Exec(context.Background(),
-		`UPDATE conversations SET status = 'running', error_message = '', updated_at = NOW() WHERE id = $1`,
+		`UPDATE conversations SET status = 'running', error_message = '', auto_resume_after = NULL, updated_at = NOW() WHERE id = $1`,
 		conversationID,
 	); err != nil {
 		o.Stop(conversationID)
@@ -93,7 +99,7 @@ func (o *Orchestrator) Start(conversationID string) error {
 	o.hub.Broadcast(ws.Event{
 		Type:           "conversation_status",
 		ConversationID: conversationID,
-		Payload:        map[string]any{"status": "running"},
+		Payload:        map[string]any{"status": "running", "auto_resume_after": nil},
 	})
 
 	go o.runLoop(ctx, conversationID)
@@ -103,13 +109,13 @@ func (o *Orchestrator) Start(conversationID string) error {
 func (o *Orchestrator) Pause(conversationID string) error {
 	o.cancelLocal(conversationID)
 	_, err := o.database.Pool.Exec(context.Background(),
-		`UPDATE conversations SET status = 'paused', updated_at = NOW() WHERE id = $1`,
+		`UPDATE conversations SET status = 'paused', auto_resume_enabled = FALSE, auto_resume_after = NULL, updated_at = NOW() WHERE id = $1`,
 		conversationID,
 	)
 	o.hub.Broadcast(ws.Event{
 		Type:           "conversation_status",
 		ConversationID: conversationID,
-		Payload:        map[string]any{"status": "paused"},
+		Payload:        map[string]any{"status": "paused", "auto_resume_after": nil},
 	})
 	return err
 }
@@ -117,13 +123,13 @@ func (o *Orchestrator) Pause(conversationID string) error {
 func (o *Orchestrator) Stop(conversationID string) error {
 	o.cancelLocal(conversationID)
 	_, err := o.database.Pool.Exec(context.Background(),
-		`UPDATE conversations SET status = 'completed', updated_at = NOW() WHERE id = $1`,
+		`UPDATE conversations SET status = 'completed', auto_resume_enabled = FALSE, auto_resume_after = NULL, updated_at = NOW() WHERE id = $1`,
 		conversationID,
 	)
 	o.hub.Broadcast(ws.Event{
 		Type:           "conversation_status",
 		ConversationID: conversationID,
-		Payload:        map[string]any{"status": "completed"},
+		Payload:        map[string]any{"status": "completed", "auto_resume_after": nil},
 	})
 	return err
 }
@@ -276,7 +282,7 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 		if nextRound < 1 {
 			nextRound = 1
 		}
-		if nextRound > conv.MaxRounds {
+		if conv.MaxRounds > 0 && nextRound > conv.MaxRounds {
 			o.completeConversation(ctx, conv, msgs)
 			return
 		}
@@ -347,20 +353,37 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 			o.recordUsage(convID, activeAgent.ID, activeAgent.Model, 0, 0, 0, status, errStr)
 			if status == "rate_limited" {
 				o.notifyQuota(convID, activeAgent.Model, errStr)
-				o.pauseWithError(convID, "Gemini API rate limit or quota exceeded. Conversation paused; you can resume later.")
+				if conv.MaxRounds == 0 {
+					nextReset := nextQuotaResetUTC()
+					msg := fmt.Sprintf("Quota exceeded on %s. Paused — will email you and auto-resume after quota reset (%s).", activeAgent.Model, nextReset.Format("2006-01-02 15:04 UTC"))
+					_, _ = o.database.Pool.Exec(context.Background(), `
+						UPDATE conversations SET status = 'paused', auto_resume_enabled = TRUE, auto_resume_after = $1, error_message = $2, updated_at = NOW() WHERE id = $3
+					`, nextReset, msg, convID)
+					if o.onAutoResumeSet != nil {
+						o.onAutoResumeSet()
+					}
+					o.hub.Broadcast(ws.Event{
+						Type:           "conversation_error",
+						ConversationID: convID,
+						Payload:        map[string]any{"status": "paused", "error": msg, "auto_resume_after": nextReset},
+					})
+				} else {
+					o.pauseWithError(convID, "API rate limit or quota exceeded. Conversation paused; you can resume later.")
+				}
 			} else {
 				o.pauseWithError(convID, errStr)
 			}
 			return
 		}
 
+		content := strings.TrimSpace(strings.ReplaceAll(resp.Content, "\r\n", "\n"))
 		seq := len(msgs) + 1
 		var saved models.Message
 		err = o.database.Pool.QueryRow(context.Background(), `
 			INSERT INTO messages (conversation_id, agent_id, sender_role, sender_name, model, round_number, sequence_number, content, input_tokens, output_tokens, latency_ms)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			RETURNING id, conversation_id, agent_id, sender_role, sender_name, model, round_number, sequence_number, content, input_tokens, output_tokens, latency_ms, created_at
-		`, convID, activeAgent.ID, senderRole, activeAgent.Name, resp.Model, nextRound, seq, resp.Content, resp.InputTokens, resp.OutputTokens, resp.LatencyMs).Scan(
+		`, convID, activeAgent.ID, senderRole, activeAgent.Name, resp.Model, nextRound, seq, content, resp.InputTokens, resp.OutputTokens, resp.LatencyMs).Scan(
 			&saved.ID, &saved.ConversationID, &saved.AgentID, &saved.SenderRole, &saved.SenderName, &saved.Model,
 			&saved.RoundNumber, &saved.SequenceNumber, &saved.Content, &saved.InputTokens, &saved.OutputTokens, &saved.LatencyMs, &saved.CreatedAt,
 		)
@@ -382,8 +405,8 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 			Payload:        saved,
 		})
 
-		// Check if we just finished the final round's B turn
-		if turn == "B" && nextRound >= conv.MaxRounds {
+		// Check if we just finished the final round's B turn (skip when MaxRounds == 0 / Unlimited)
+		if conv.MaxRounds > 0 && turn == "B" && nextRound >= conv.MaxRounds {
 			updatedMsgs := append(msgs, saved)
 			o.completeConversation(ctx, conv, updatedMsgs)
 			return
@@ -395,10 +418,14 @@ func (o *Orchestrator) runLoop(ctx context.Context, convID string) {
 		}
 
 		// Brief breathing pause so UI stays smooth and RPM stays gentle
+		pause := 1500 * time.Millisecond
+		if conv.MaxRounds == 0 {
+			pause = 2500 * time.Millisecond
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(pause):
 		}
 	}
 }
@@ -519,10 +546,19 @@ func (o *Orchestrator) recordUsage(convID, agentID, model string, inTok, outTok,
 	if ai.IsOpenRouterModel(model) {
 		providerName = "openrouter"
 	}
+	errMsg = truncateRunes(strings.TrimSpace(errMsg), 300)
 	_, _ = o.database.Pool.Exec(context.Background(), `
 		INSERT INTO api_usage (user_id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 	`, userPtr, convPtr, agentPtr, providerName, model, inTok, outTok, latencyMs, status, errMsg)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 const maxVerbatimHistory = 6
@@ -643,4 +679,16 @@ func buildAgentContext(conv *models.Conversation, self, other *models.Agent, sel
 func isRateLimitError(msg string) bool {
 	l := strings.ToLower(msg)
 	return strings.Contains(l, "429") || strings.Contains(l, "rate limit") || strings.Contains(l, "quota") || strings.Contains(l, "resource_exhausted")
+}
+
+// nextQuotaResetUTC returns the next Pacific Time midnight + 5 minutes in UTC,
+// matching Google AI Studio's daily RPD reset schedule.
+func nextQuotaResetUTC() time.Time {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		loc = time.FixedZone("PST", -8*3600)
+	}
+	nowPT := time.Now().In(loc)
+	nextPT := time.Date(nowPT.Year(), nowPT.Month(), nowPT.Day()+1, 0, 5, 0, 0, loc)
+	return nextPT.UTC()
 }

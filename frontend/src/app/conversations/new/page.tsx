@@ -85,7 +85,7 @@ export default function NewConversationPage() {
         auto_continue: autoContinue,
         enable_summary: enableSummary,
         allow_human_intervene: allowHuman,
-        max_requests: Number(maxRounds) * 2 + 4,
+        max_requests: Number(maxRounds) === 0 ? 0 : Number(maxRounds) * 2 + 4,
         auto_start: true,
       });
       router.push(`/conversations/${res.id}`);
@@ -244,6 +244,7 @@ export default function NewConversationPage() {
                     {r} rounds
                   </option>
                 ))}
+                <option value={0}>∞ Unlimited (auto-resumes after reset)</option>
               </select>
             </div>
 
@@ -261,6 +262,16 @@ export default function NewConversationPage() {
               />
             </div>
           </div>
+
+          {maxRounds === 0 && (
+            <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-3.5 text-xs text-blue-300">
+              <strong>∞ Unlimited mode:</strong> Keeps talking continuously
+              until a model hits its quota. When quota runs out, it pauses
+              safely, emails you, and <strong>automatically resumes</strong>{" "}
+              after the daily quota reset (sending you an email right before it
+              restarts).
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-5 pt-2 text-xs">
             <label className="flex items-center gap-2 cursor-pointer">
@@ -307,7 +318,8 @@ export default function NewConversationPage() {
               <Bot className="h-4 w-4" /> {agentB?.name || "Agent B"}
             </span>
             <span className="ml-auto text-xs text-muted capitalize">
-              {mode.replace("_", " ")} · {maxRounds} rounds
+              {mode.replace("_", " ")} ·{" "}
+              {maxRounds === 0 ? "∞ Unlimited" : `${maxRounds} rounds`}
             </span>
           </div>
         </div>
