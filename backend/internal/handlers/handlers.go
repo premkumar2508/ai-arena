@@ -52,19 +52,31 @@ func NewServer(cfg *config.Config, database *db.Database, provider ai.Provider, 
 }
 
 func (s *Server) ResolveProviderForUser(ctx context.Context, userID string) ai.Provider {
-	if userID == "" || s.cipher == nil {
-		return s.provider
+	geminiKey := s.cfg.GeminiAPIKey
+	openRouterKey := s.cfg.OpenRouterAPIKey
+	if userID != "" && s.cipher != nil {
+		var encGemini, encOR string
+		err := s.db.Pool.QueryRow(ctx, `
+			SELECT COALESCE(encrypted_gemini_key, ''), COALESCE(encrypted_openrouter_key, '')
+			FROM user_settings WHERE user_id = $1
+		`, userID).Scan(&encGemini, &encOR)
+		if err == nil {
+			if encGemini != "" {
+				if dec, dErr := s.cipher.Decrypt(encGemini); dErr == nil && strings.TrimSpace(dec) != "" {
+					geminiKey = dec
+				}
+			}
+			if encOR != "" {
+				if dec, dErr := s.cipher.Decrypt(encOR); dErr == nil && strings.TrimSpace(dec) != "" {
+					openRouterKey = dec
+				}
+			}
+		}
 	}
-	var encrypted string
-	err := s.db.Pool.QueryRow(ctx, `SELECT encrypted_gemini_key FROM user_settings WHERE user_id = $1`, userID).Scan(&encrypted)
-	if err != nil || encrypted == "" {
-		return s.provider
-	}
-	apiKey, err := s.cipher.Decrypt(encrypted)
-	if err != nil || strings.TrimSpace(apiKey) == "" {
-		return s.provider
-	}
-	return ai.NewGeminiProvider(apiKey, s.provider.DefaultModel(), s.provider.DefaultTTSModel())
+	return ai.NewRouterProvider(
+		ai.NewGeminiProvider(geminiKey, s.cfg.GeminiModel, s.cfg.GeminiTTSModel),
+		ai.NewOpenRouterProvider(openRouterKey, s.cfg.OpenRouterModel),
+	)
 }
 
 func (s *Server) providerForRequest(r *http.Request) ai.Provider {
@@ -89,11 +101,16 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/settings/api-key", s.requireAuth(s.handleSaveAPIKey))
 	mux.HandleFunc("DELETE /api/settings/api-key", s.requireAuth(s.handleDeleteAPIKey))
+	mux.HandleFunc("PUT /api/settings/openrouter-key", s.requireAuth(s.handleSaveOpenRouterKey))
+	mux.HandleFunc("DELETE /api/settings/openrouter-key", s.requireAuth(s.handleDeleteOpenRouterKey))
 	mux.HandleFunc("POST /api/provider/validate", s.requireAuth(s.handleValidateProvider))
+	mux.HandleFunc("POST /api/provider/validate-openrouter", s.requireAuth(s.handleValidateOpenRouter))
 	mux.HandleFunc("POST /api/tts", s.requireAuth(s.handleTTS))
 
 	mux.HandleFunc("GET /api/dashboard/stats", s.requireAuth(s.handleDashboardStats))
 	mux.HandleFunc("GET /api/analytics", s.requireAuth(s.handleAnalytics))
+	mux.HandleFunc("GET /api/rate-limits", s.requireAuth(s.handleRateLimits))
+	mux.HandleFunc("PUT /api/admin/model-limits", s.requireAdmin(s.handleUpdateModelLimit))
 
 	mux.HandleFunc("GET /api/agents", s.requireAuth(s.handleListAgents))
 	mux.HandleFunc("POST /api/agents", s.requireAuth(s.handleCreateAgent))
@@ -420,18 +437,23 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if u != nil && u.ID != "" {
 		userID = u.ID
 	}
-	var preview, prefModel, prefTTS string
+	var preview, orPreview, prefModel, prefTTS string
 	err := s.db.Pool.QueryRow(r.Context(), `
-		SELECT key_preview, preferred_model, preferred_tts_model FROM user_settings WHERE user_id = $1
-	`, userID).Scan(&preview, &prefModel, &prefTTS)
+		SELECT COALESCE(key_preview, ''), COALESCE(openrouter_key_preview, ''), COALESCE(preferred_model, ''), COALESCE(preferred_tts_model, '')
+		FROM user_settings WHERE user_id = $1
+	`, userID).Scan(&preview, &orPreview, &prefModel, &prefTTS)
 	hasCustom := err == nil && preview != ""
+	hasCustomOR := err == nil && orPreview != ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"has_custom_key":      hasCustom,
-		"key_preview":         preview,
-		"preferred_model":     prefModel,
-		"preferred_tts_model": prefTTS,
-		"platform_configured": s.provider.IsConfigured(),
-		"email_alerts_ready":  s.notifier != nil && s.notifier.Enabled(),
+		"has_custom_key":            hasCustom,
+		"key_preview":               preview,
+		"has_custom_openrouter_key": hasCustomOR,
+		"openrouter_key_preview":    orPreview,
+		"openrouter_platform_ready": s.cfg.OpenRouterAPIKey != "",
+		"preferred_model":           prefModel,
+		"preferred_tts_model":       prefTTS,
+		"platform_configured":       s.provider.IsConfigured(),
+		"email_alerts_ready":        s.notifier != nil && s.notifier.Enabled(),
 	})
 }
 
@@ -487,6 +509,80 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_custom_key": false,
 		"key_preview":    "",
+	})
+}
+
+func (s *Server) handleSaveOpenRouterKey(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	key := strings.TrimSpace(req.APIKey)
+	if len(key) < 12 {
+		writeError(w, http.StatusBadRequest, "Please enter a valid OpenRouter API key (sk-or-...).")
+		return
+	}
+	u := auth.UserFromContext(r.Context())
+	userID := "local"
+	if u != nil && u.ID != "" {
+		userID = u.ID
+	}
+	encrypted, err := s.cipher.Encrypt(key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to encrypt OpenRouter key.")
+		return
+	}
+	preview := crypto.MaskAPIKey(key)
+	_, err = s.db.Pool.Exec(r.Context(), `
+		INSERT INTO user_settings (user_id, encrypted_openrouter_key, openrouter_key_preview, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (user_id)
+		DO UPDATE SET encrypted_openrouter_key = EXCLUDED.encrypted_openrouter_key, openrouter_key_preview = EXCLUDED.openrouter_key_preview, updated_at = NOW()
+	`, userID, encrypted, preview)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to save OpenRouter key.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_custom_openrouter_key": true,
+		"openrouter_key_preview":    preview,
+	})
+}
+
+func (s *Server) handleDeleteOpenRouterKey(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	userID := "local"
+	if u != nil && u.ID != "" {
+		userID = u.ID
+	}
+	_, _ = s.db.Pool.Exec(r.Context(), `
+		UPDATE user_settings SET encrypted_openrouter_key = '', openrouter_key_preview = '', updated_at = NOW() WHERE user_id = $1
+	`, userID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_custom_openrouter_key": false,
+		"openrouter_key_preview":    "",
+	})
+}
+
+func (s *Server) handleValidateOpenRouter(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	prov := s.providerForRequest(r)
+	rp, ok := prov.(*ai.RouterProvider)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "OpenRouter router unavailable")
+		return
+	}
+	if err := rp.ValidateOpenRouter(ctx); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid": true,
+		"model": s.cfg.OpenRouterModel,
 	})
 }
 
@@ -1267,10 +1363,15 @@ func (s *Server) SendDailyUsageReportNow(ctx context.Context) error {
 				}
 			}
 		}
-		pct := (float64(reqs) / float64(limit)) * 100
-		rem := limit - reqs
-		if rem < 0 {
-			rem = 0
+		pct := 0.0
+		rem := 0
+		modelLimit := s.getModelRPDLimit(ctx, model)
+		if modelLimit > 0 {
+			pct = (float64(reqs) / float64(modelLimit)) * 100
+			rem = modelLimit - reqs
+			if rem < 0 {
+				rem = 0
+			}
 		}
 		report = append(report, notify.UserModelUsageRow{
 			UserLabel:    label,
@@ -1278,7 +1379,7 @@ func (s *Server) SendDailyUsageReportNow(ctx context.Context) error {
 			Requests:     reqs,
 			InputTokens:  inTok,
 			OutputTokens: outTok,
-			DailyLimit:   limit,
+			DailyLimit:   modelLimit,
 			PercentUsed:  pct,
 			Remaining:    rem,
 		})
@@ -1359,17 +1460,14 @@ func (s *Server) AlertQuotaExceeded(userID, model, reason string) {
 		`, model, dayStart).Scan(&usedToday)
 	}
 
-	limit := s.cfg.DailyRequestLimit
-	if limit <= 0 {
-		limit = 500
-	}
+	limit := s.getModelRPDLimit(ctx, model)
 
 	// If called after a successful request (empty reason), only alert when limit is reached/exceeded
 	if reason == "" {
-		if usedToday < limit {
+		if limit <= 0 || usedToday < limit {
 			return
 		}
-		reason = fmt.Sprintf("Daily request budget exceeded (%d / %d requests today)", usedToday, limit)
+		reason = fmt.Sprintf("Model daily limit reached (%d / %d RPD today)", usedToday, limit)
 	}
 
 	userLabel := "Unknown / Anonymous"
@@ -1486,17 +1584,22 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			pct := (float64(reqs) / float64(limit)) * 100
-			rem := limit - reqs
-			if rem < 0 {
-				rem = 0
+			modelLimit := s.getModelRPDLimit(ctx, model)
+			pct := 0.0
+			rem := 0
+			if modelLimit > 0 {
+				pct = (float64(reqs) / float64(modelLimit)) * 100
+				rem = modelLimit - reqs
+				if rem < 0 {
+					rem = 0
+				}
 			}
 			modelRows = append(modelRows, modelUsageRow{
 				UserLabel:   label,
 				Model:       model,
 				Requests:    reqs,
 				Tokens:      toks,
-				DailyLimit:  limit,
+				DailyLimit:  modelLimit,
 				PercentUsed: pct,
 				Remaining:   rem,
 			})
@@ -1553,4 +1656,207 @@ func (s *Server) handleAdminSetUserStatus(w http.ResponseWriter, r *http.Request
 		"email":           req.Email,
 		"approval_status": req.Status,
 	})
+}
+
+func (s *Server) getModelRPDLimit(ctx context.Context, model string) int {
+	var rpd int
+	err := s.db.Pool.QueryRow(ctx, `SELECT rpd_limit FROM model_limits WHERE model = $1`, model).Scan(&rpd)
+	if err == nil {
+		return rpd
+	}
+	if s.cfg.DailyRequestLimit > 0 {
+		return s.cfg.DailyRequestLimit
+	}
+	return 500
+}
+
+func (s *Server) handleRateLimits(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	u := auth.UserFromContext(ctx)
+
+	days := 28
+	switch r.URL.Query().Get("days") {
+	case "1":
+		days = 1
+	case "7":
+		days = 7
+	case "28":
+		days = 28
+	}
+	nowUTC := time.Now().UTC()
+	since := nowUTC.AddDate(0, 0, -days)
+	if days == 1 {
+		since = time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	dayStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	type rateLimitRow struct {
+		Model       string `json:"model"`
+		DisplayName string `json:"display_name"`
+		Category    string `json:"category"`
+		RPMLimit    int    `json:"rpm_limit"`
+		TPMLimit    int    `json:"tpm_limit"`
+		RPDLimit    int    `json:"rpd_limit"`
+		PeakRPM     int    `json:"peak_rpm"`
+		PeakTPM     int    `json:"peak_tpm"`
+		RPDUsed     int    `json:"rpd_used"`
+		TotalUsed   int    `json:"total_used"`
+	}
+
+	limitRows, err := s.db.Pool.Query(ctx, `
+		SELECT model, display_name, category, rpm_limit, tpm_limit, rpd_limit
+		FROM model_limits
+		ORDER BY CASE WHEN rpd_limit < 0 THEN 0 WHEN rpd_limit > 0 THEN 1 ELSE 2 END, rpd_limit DESC, model ASC
+	`)
+	itemsMap := make(map[string]*rateLimitRow)
+	order := []string{}
+	if err == nil {
+		defer limitRows.Close()
+		for limitRows.Next() {
+			var row rateLimitRow
+			if err := limitRows.Scan(&row.Model, &row.DisplayName, &row.Category, &row.RPMLimit, &row.TPMLimit, &row.RPDLimit); err != nil {
+				continue
+			}
+			itemsMap[row.Model] = &row
+			order = append(order, row.Model)
+		}
+	}
+
+	// Calculate peak RPM & peak TPM per model in window (1-minute buckets)
+	var peakQuery string
+	var peakArgs []any
+	if s.authEnabled() && u != nil && !s.isAdminUser(u) {
+		peakQuery = `
+			SELECT model,
+			       COALESCE(MAX(req_count), 0)::int,
+			       COALESCE(MAX(tok_count), 0)::int
+			FROM (
+				SELECT model, date_trunc('minute', created_at) AS min_bucket,
+				       COUNT(*)::int AS req_count,
+				       COALESCE(SUM(input_tokens + output_tokens), 0)::int AS tok_count
+				FROM api_usage
+				WHERE created_at >= $1 AND user_id = $2
+				GROUP BY model, min_bucket
+			) t
+			GROUP BY model`
+		peakArgs = []any{since, u.ID}
+	} else {
+		peakQuery = `
+			SELECT model,
+			       COALESCE(MAX(req_count), 0)::int,
+			       COALESCE(MAX(tok_count), 0)::int
+			FROM (
+				SELECT model, date_trunc('minute', created_at) AS min_bucket,
+				       COUNT(*)::int AS req_count,
+				       COALESCE(SUM(input_tokens + output_tokens), 0)::int AS tok_count
+				FROM api_usage
+				WHERE created_at >= $1
+				GROUP BY model, min_bucket
+			) t
+			GROUP BY model`
+		peakArgs = []any{since}
+	}
+
+	pRows, err := s.db.Pool.Query(ctx, peakQuery, peakArgs...)
+	if err == nil {
+		defer pRows.Close()
+		for pRows.Next() {
+			var m string
+			var rpm, tpm int
+			if err := pRows.Scan(&m, &rpm, &tpm); err != nil {
+				continue
+			}
+			if _, ok := itemsMap[m]; !ok {
+				itemsMap[m] = &rateLimitRow{
+					Model:       m,
+					DisplayName: m,
+					Category:    "Other models",
+					RPMLimit:    15,
+					TPMLimit:    250000,
+					RPDLimit:    s.cfg.DailyRequestLimit,
+				}
+				order = append(order, m)
+			}
+			itemsMap[m].PeakRPM = rpm
+			itemsMap[m].PeakTPM = tpm
+		}
+	}
+
+	// Calculate total used in window & today's RPD
+	var rpdQuery string
+	var rpdArgs []any
+	if s.authEnabled() && u != nil && !s.isAdminUser(u) {
+		rpdQuery = `
+			SELECT model,
+			       COUNT(*)::int,
+			       COUNT(*) FILTER (WHERE created_at >= $2)::int
+			FROM api_usage
+			WHERE created_at >= $1 AND user_id = $3
+			GROUP BY model`
+		rpdArgs = []any{since, dayStart, u.ID}
+	} else {
+		rpdQuery = `
+			SELECT model,
+			       COUNT(*)::int,
+			       COUNT(*) FILTER (WHERE created_at >= $2)::int
+			FROM api_usage
+			WHERE created_at >= $1
+			GROUP BY model`
+		rpdArgs = []any{since, dayStart}
+	}
+
+	dRows, err := s.db.Pool.Query(ctx, rpdQuery, rpdArgs...)
+	if err == nil {
+		defer dRows.Close()
+		for dRows.Next() {
+			var m string
+			var totalUsed, rpdUsed int
+			if err := dRows.Scan(&m, &totalUsed, &rpdUsed); err != nil {
+				continue
+			}
+			if row, ok := itemsMap[m]; ok {
+				row.TotalUsed = totalUsed
+				row.RPDUsed = rpdUsed
+			}
+		}
+	}
+
+	result := make([]rateLimitRow, 0, len(order))
+	for _, m := range order {
+		result = append(result, *itemsMap[m])
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"days":     days,
+		"is_admin": s.isAdminUser(u),
+		"models":   result,
+	})
+}
+
+func (s *Server) handleUpdateModelLimit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model    string `json:"model"`
+		RPMLimit int    `json:"rpm_limit"`
+		TPMLimit int    `json:"tpm_limit"`
+		RPDLimit int    `json:"rpd_limit"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Model) == "" {
+		writeError(w, http.StatusBadRequest, "model is required")
+		return
+	}
+	if req.RPMLimit < -1 || req.TPMLimit < -1 || req.RPDLimit < -1 {
+		writeError(w, http.StatusBadRequest, "limits must be -1 (Unlimited) or >= 0")
+		return
+	}
+	_, err := s.db.Pool.Exec(r.Context(), `
+		INSERT INTO model_limits (model, display_name, category, rpm_limit, tpm_limit, rpd_limit, updated_at)
+		VALUES ($1, $1, 'Custom', $2, $3, $4, NOW())
+		ON CONFLICT (model)
+		DO UPDATE SET rpm_limit = EXCLUDED.rpm_limit, tpm_limit = EXCLUDED.tpm_limit, rpd_limit = EXCLUDED.rpd_limit, updated_at = NOW()
+	`, strings.TrimSpace(req.Model), req.RPMLimit, req.TPMLimit, req.RPDLimit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
 }

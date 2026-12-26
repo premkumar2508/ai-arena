@@ -61,11 +61,19 @@ export function ModelSelect({
   const grouped = {
     "Gemini 4 (Chat)": models.filter((m) => m.category === "gemini-4"),
     "Live API (Voice & Chat)": models.filter((m) => m.category === "live"),
+    "OpenRouter Free Models (:free)": models.filter(
+      (m) => m.category === "openrouter-free"
+    ),
+    "OpenRouter (GPT / Claude / DeepSeek / Llama)": models.filter(
+      (m) => m.category === "openrouter"
+    ),
     "All Other Gemini Models": models.filter(
       (m) =>
         m.category !== "gemini-4" &&
         m.category !== "live" &&
-        m.category !== "tts"
+        m.category !== "tts" &&
+        m.category !== "openrouter-free" &&
+        m.category !== "openrouter"
     ),
     "Voice / TTS Only (Use in Voice Settings)": models.filter(
       (m) => m.category === "tts"

@@ -14,6 +14,8 @@ type Config struct {
 	GeminiAPIKey       string
 	GeminiModel        string
 	GeminiTTSModel     string
+	OpenRouterAPIKey   string
+	OpenRouterModel    string
 	NeonAuthBaseURL    string
 	NeonAuthJWKSURL    string
 	EncryptionKey      string
@@ -37,6 +39,8 @@ func Load() *Config {
 		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
 		GeminiTTSModel:     getEnv("GEMINI_TTS_MODEL", "gemini-4-live"),
+		OpenRouterAPIKey:   strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
+		OpenRouterModel:    getEnv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
 		NeonAuthBaseURL:    strings.TrimSpace(os.Getenv("NEON_AUTH_BASE_URL")),
 		NeonAuthJWKSURL:    strings.TrimSpace(os.Getenv("NEON_AUTH_JWKS_URL")),
 		EncryptionKey:      getEnv("ENCRYPTION_KEY", getEnv("NEON_AUTH_JWKS_URL", getEnv("GEMINI_API_KEY", "ai-arena-local-dev-secret"))),

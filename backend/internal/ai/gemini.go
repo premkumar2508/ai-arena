@@ -469,13 +469,25 @@ func (g *GeminiProvider) synthesizeViaLiveAPI(ctx context.Context, text, voiceNa
 
 func curatedGeminiModels() []ModelInfo {
 	return []ModelInfo{
-		{ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen (Fast & Smart)", Category: "gemini-4"},
-		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon (Fast Reasoning)", Category: "gemini-4"},
-		{ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon (Frontier)", Category: "gemini-4"},
-		{ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon (Deep Research)", Category: "gemini-4"},
-		{ID: "gemini-4-live", DisplayName: "Gemini 4 Live (Live API Voice & Chat)", Category: "live"},
-		{ID: "gemini-3.8-flash-tts", DisplayName: "Gemini 3.8 Flash TTS (Voice)", Category: "tts"},
-		{ID: "gemini-3.5-flash-lite", DisplayName: "Gemini 3.5 Flash-Lite", Category: "gemini"},
+		{ID: "gemini-4-live", DisplayName: "Gemini 4 Live (Unlimited RPD · 65K TPM)", Category: "live"},
+		{ID: "gemini-3-flash-live", DisplayName: "Gemini 3 Flash Live (Unlimited RPD · 65K TPM)", Category: "live"},
+		{ID: "gemini-3.8-live", DisplayName: "Gemini 3.8 Live (Unlimited RPD · 65K TPM)", Category: "live"},
+		{ID: "gemini-3.5-flash-lite", DisplayName: "Gemini 3.5 Flash Lite (15 RPM · 500 RPD)", Category: "gemini"},
+		{ID: "gemini-3.1-flash-lite", DisplayName: "Gemini 3.1 Flash Lite (15 RPM · 500 RPD)", Category: "gemini"},
+		{ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen (5 RPM · 20 RPD)", Category: "gemini-4"},
+		{ID: "gemini-helium", DisplayName: "Gemini Helium (5 RPM · 20 RPD)", Category: "gemini-4"},
+		{ID: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash (5 RPM · 20 RPD)", Category: "gemini"},
+		{ID: "gemini-3.6-flash", DisplayName: "Gemini 3.6 Flash (5 RPM · 20 RPD)", Category: "gemini"},
+		{ID: "gemini-3-flash", DisplayName: "Gemini 3 Flash (5 RPM · 20 RPD)", Category: "gemini"},
+		{ID: "gemma-4-26b", DisplayName: "Gemma 4 26B (30 RPM · 14.4K RPD)", Category: "gemini"},
+		{ID: "gemma-4-31b", DisplayName: "Gemma 4 31B (30 RPM · 14.4K RPD)", Category: "gemini"},
+		{ID: "gemini-3.8-flash-tts", DisplayName: "Gemini 3.8 Flash TTS (3 RPM · 10 RPD)", Category: "tts"},
+		{ID: "gemini-3.8-flash-lite-tts", DisplayName: "Gemini 3.8 Flash Lite TTS (3 RPM · 10 RPD)", Category: "tts"},
+		{ID: "gemini-3.1-flash-tts", DisplayName: "Gemini 3.1 Flash TTS (3 RPM · 10 RPD)", Category: "tts"},
+		{ID: "gemini-live-1", DisplayName: "Gemini Live 1 (5 RPM · 20 RPD)", Category: "live"},
+		{ID: "gemini-live-duplex-1", DisplayName: "Gemini Live Duplex 1 (5 RPM · 5 RPD)", Category: "live"},
+		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon (0/0 Free tier)", Category: "gemini-4"},
+		{ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon (0/0 Free tier)", Category: "gemini-4"},
 	}
 }
 

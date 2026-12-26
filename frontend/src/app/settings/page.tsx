@@ -18,6 +18,8 @@ import { useTheme } from "@/components/ThemeProvider";
 export default function SettingsPage() {
   const { theme, toggleTheme } = useTheme();
   const [status, setStatus] = useState<SystemStatus | null>(null);
+
+  // Gemini BYOK
   const [hasCustomKey, setHasCustomKey] = useState(false);
   const [keyPreview, setKeyPreview] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -27,6 +29,20 @@ export default function SettingsPage() {
     type: "ok" | "err";
     text: string;
   } | null>(null);
+
+  // OpenRouter BYOK
+  const [hasCustomORKey, setHasCustomORKey] = useState(false);
+  const [orKeyPreview, setORKeyPreview] = useState("");
+  const [orPlatformReady, setORPlatformReady] = useState(false);
+  const [orKeyInput, setORKeyInput] = useState("");
+  const [showORKey, setShowORKey] = useState(false);
+  const [savingORKey, setSavingORKey] = useState(false);
+  const [orKeyMsg, setORKeyMsg] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
+  const [testingOR, setTestingOR] = useState(false);
+  const [orTestMsg, setORTestMsg] = useState<string | null>(null);
 
   const [checking, setChecking] = useState(false);
   const [checkMsg, setCheckMsg] = useState<string | null>(null);
@@ -38,6 +54,9 @@ export default function SettingsPage() {
       .then((s) => {
         setHasCustomKey(s.has_custom_key);
         setKeyPreview(s.key_preview);
+        setHasCustomORKey(Boolean(s.has_custom_openrouter_key));
+        setORKeyPreview(s.openrouter_key_preview || "");
+        setORPlatformReady(Boolean(s.openrouter_platform_ready));
       })
       .catch(() => {});
   };
@@ -58,7 +77,7 @@ export default function SettingsPage() {
       setApiKeyInput("");
       setKeyMsg({
         type: "ok",
-        text: `Custom Gemini API key saved & encrypted (${res.key_preview}). All your chats and voice calls will now use your key.`,
+        text: `Custom Gemini API key saved & encrypted (${res.key_preview}). All your Gemini chats and voice calls will now use your key.`,
       });
     } catch (err) {
       setKeyMsg({
@@ -82,7 +101,7 @@ export default function SettingsPage() {
       setKeyPreview("");
       setKeyMsg({
         type: "ok",
-        text: "Custom API key removed. Switched back to platform default key.",
+        text: "Custom Gemini key removed. Switched back to platform default key.",
       });
     } catch (err) {
       setKeyMsg({
@@ -94,13 +113,56 @@ export default function SettingsPage() {
     }
   };
 
+  const handleSaveORKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orKeyInput.trim()) return;
+    setSavingORKey(true);
+    setORKeyMsg(null);
+    try {
+      const res = await api.saveOpenRouterKey(orKeyInput.trim());
+      setHasCustomORKey(res.has_custom_openrouter_key);
+      setORKeyPreview(res.openrouter_key_preview);
+      setORKeyInput("");
+      setORKeyMsg({
+        type: "ok",
+        text: `OpenRouter API key saved & encrypted (${res.openrouter_key_preview}). Pick any OpenRouter model (e.g., Llama, DeepSeek, Claude, GPT) in Agent Studio or Create Conversation!`,
+      });
+    } catch (err) {
+      setORKeyMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to save OpenRouter key",
+      });
+    } finally {
+      setSavingORKey(false);
+    }
+  };
+
+  const handleRemoveORKey = async () => {
+    if (!confirm("Remove your custom OpenRouter API key?")) return;
+    setSavingORKey(true);
+    setORKeyMsg(null);
+    try {
+      await api.deleteOpenRouterKey();
+      setHasCustomORKey(false);
+      setORKeyPreview("");
+      setORKeyMsg({ type: "ok", text: "Custom OpenRouter key removed." });
+    } catch (err) {
+      setORKeyMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to remove OpenRouter key",
+      });
+    } finally {
+      setSavingORKey(false);
+    }
+  };
+
   const handleTest = async () => {
     setChecking(true);
     setCheckMsg(null);
     try {
       const res = await api.validateProvider();
       setCheckMsg(
-        `Connection verified successfully using ${res.model} (${
+        `Gemini connection verified using ${res.model} (${
           hasCustomKey ? "your custom key" : "platform default key"
         }).`
       );
@@ -111,12 +173,30 @@ export default function SettingsPage() {
     }
   };
 
+  const handleTestOR = async () => {
+    setTestingOR(true);
+    setORTestMsg(null);
+    try {
+      await api.validateOpenRouter();
+      setORTestMsg(
+        `OpenRouter key verified successfully (${
+          hasCustomORKey ? "your custom key" : "platform default key"
+        }).`
+      );
+    } catch (err) {
+      setORTestMsg(err instanceof Error ? err.message : "Validation failed");
+    } finally {
+      setTestingOR(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div>
         <h2 className="text-xl font-bold">Settings</h2>
         <p className="text-sm text-muted">
-          Manage appearance, your own Gemini API key, and security status.
+          Manage appearance, your own Gemini & OpenRouter API keys, and security
+          status.
         </p>
       </div>
 
@@ -138,7 +218,7 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      {/* Custom Per-User API Key */}
+      {/* Custom Per-User Gemini API Key */}
       <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold">
@@ -169,9 +249,8 @@ export default function SettingsPage() {
           >
             Google AI Studio
           </a>{" "}
-          so all your debates, chats, and voice calls run on your own quota.
-          Your key is encrypted with <strong>AES-256-GCM</strong> before storing
-          and is never sent back to the browser.
+          for Gemini chat models and <strong>Gemini 4 Live</strong> voice calls.
+          Encrypted with <strong>AES-256-GCM</strong>.
         </p>
 
         <form onSubmit={handleSaveKey} className="flex flex-col gap-3 sm:flex-row">
@@ -207,7 +286,7 @@ export default function SettingsPage() {
             className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 px-4 py-2.5 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-40"
           >
             {savingKey && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save Custom Key
+            Save Gemini Key
           </button>
           {hasCustomKey && (
             <button
@@ -234,7 +313,124 @@ export default function SettingsPage() {
         )}
       </div>
 
-      {/* AI Provider Status */}
+      {/* Custom Per-User OpenRouter API Key */}
+      <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <KeyRound className="h-4 w-4 text-violet-400" /> OpenRouter API Key
+            (GPT · Claude · DeepSeek · Llama · Free Models)
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              hasCustomORKey
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                : orPlatformReady
+                  ? "border-blue-500/30 bg-blue-500/10 text-blue-400"
+                  : "border-border bg-surface-2 text-muted"
+            }`}
+          >
+            <Lock className="h-3 w-3" />
+            {hasCustomORKey
+              ? `Active: ${orKeyPreview}`
+              : orPlatformReady
+                ? "Platform key active"
+                : "Not configured"}
+          </span>
+        </div>
+
+        <p className="text-xs text-muted">
+          Get a free key from{" "}
+          <a
+            href="https://openrouter.ai/keys"
+            target="_blank"
+            rel="noreferrer"
+            className="text-accent hover:underline"
+          >
+            openrouter.ai/keys
+          </a>{" "}
+          to unlock <strong>:free</strong> models (Llama 3.3, DeepSeek R1, Qwen
+          3, Gemma 3) plus GPT-4o and Claude 3.5. Any model ID with a{" "}
+          <code>/</code> automatically routes through OpenRouter!
+        </p>
+
+        <form onSubmit={handleSaveORKey} className="flex flex-col gap-3 sm:flex-row">
+          <div className="relative flex-1">
+            <input
+              type={showORKey ? "text" : "password"}
+              value={orKeyInput}
+              onChange={(e) => setORKeyInput(e.target.value)}
+              placeholder={
+                hasCustomORKey
+                  ? "Enter a new key to replace your OpenRouter key..."
+                  : "sk-or-v1-..."
+              }
+              autoComplete="off"
+              className="w-full rounded-lg border border-border bg-surface-2 px-3.5 py-2.5 pr-10 text-sm outline-none focus:border-violet-500"
+            />
+            <button
+              type="button"
+              onClick={() => setShowORKey((s) => !s)}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-text"
+              aria-label="Toggle visibility"
+            >
+              {showORKey ? (
+                <EyeOff className="h-4 w-4" />
+              ) : (
+                <Eye className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+          <button
+            type="submit"
+            disabled={savingORKey || !orKeyInput.trim()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-fuchsia-600 px-4 py-2.5 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-40"
+          >
+            {savingORKey && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Save OpenRouter Key
+          </button>
+          {hasCustomORKey && (
+            <button
+              type="button"
+              onClick={handleRemoveORKey}
+              disabled={savingORKey}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Remove
+            </button>
+          )}
+        </form>
+
+        {orKeyMsg && (
+          <div
+            className={`rounded-lg border p-3 text-xs ${
+              orKeyMsg.type === "ok"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+            }`}
+          >
+            {orKeyMsg.text}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          <button
+            type="button"
+            onClick={handleTestOR}
+            disabled={testingOR}
+            className="inline-flex items-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-4 py-2 text-xs font-medium text-violet-300 hover:bg-violet-500/20 disabled:opacity-50"
+          >
+            {testingOR ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            )}
+            Test OpenRouter Key
+          </button>
+          {orTestMsg && <span className="text-xs text-muted">{orTestMsg}</span>}
+        </div>
+      </div>
+
+      {/* Gemini Connection Check */}
       <div className="rounded-2xl border border-border bg-surface p-6 space-y-4">
         <div className="text-sm font-semibold">
           Connection Check (Google Gemini)
@@ -278,10 +474,9 @@ export default function SettingsPage() {
           <Shield className="h-4 w-4 text-emerald-400" /> Security
         </div>
         <p className="text-xs text-muted">
-          Both the platform <code>GEMINI_API_KEY</code> and per-user custom keys
-          are used exclusively on the Go backend. Custom keys are encrypted at
-          rest with <strong>AES-256-GCM</strong> and are never returned in API
-          responses.
+          All Gemini and OpenRouter API keys are used exclusively on the Go
+          backend. Custom keys are encrypted at rest with{" "}
+          <strong>AES-256-GCM</strong> and are never returned in API responses.
         </p>
       </div>
     </div>

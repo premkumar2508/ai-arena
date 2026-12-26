@@ -32,11 +32,18 @@ func main() {
 	}
 	defer database.Close()
 
-	provider := ai.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.GeminiTTSModel)
-	if !provider.IsConfigured() {
-		log.Println("WARNING: GEMINI_API_KEY is not set in backend/.env. The UI will display a configuration notice until set.")
+	geminiProv := ai.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.GeminiTTSModel)
+	openRouterProv := ai.NewOpenRouterProvider(cfg.OpenRouterAPIKey, cfg.OpenRouterModel)
+	provider := ai.NewRouterProvider(geminiProv, openRouterProv)
+	if !geminiProv.IsConfigured() {
+		log.Println("WARNING: GEMINI_API_KEY is not set in backend/.env.")
 	} else {
-		log.Printf("Gemini provider configured (text: %s, tts: %s)", provider.DefaultModel(), provider.DefaultTTSModel())
+		log.Printf("Gemini provider configured (text: %s, tts: %s)", geminiProv.DefaultModel(), geminiProv.DefaultTTSModel())
+	}
+	if openRouterProv.IsConfigured() {
+		log.Printf("OpenRouter provider configured (default: %s)", openRouterProv.DefaultModel())
+	} else {
+		log.Println("INFO: OPENROUTER_API_KEY not set (users can still add their own key in Settings).")
 	}
 
 	hub := ws.NewHub()

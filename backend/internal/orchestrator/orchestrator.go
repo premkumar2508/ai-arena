@@ -515,10 +515,14 @@ func (o *Orchestrator) recordUsage(convID, agentID, model string, inTok, outTok,
 	if agentID != "" {
 		agentPtr = &agentID
 	}
+	providerName := "gemini"
+	if ai.IsOpenRouterModel(model) {
+		providerName = "openrouter"
+	}
 	_, _ = o.database.Pool.Exec(context.Background(), `
 		INSERT INTO api_usage (user_id, conversation_id, agent_id, provider, model, input_tokens, output_tokens, latency_ms, status, error_message)
-		VALUES ($1, $2, $3, 'gemini', $4, $5, $6, $7, $8, $9)
-	`, userPtr, convPtr, agentPtr, model, inTok, outTok, latencyMs, status, errMsg)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, userPtr, convPtr, agentPtr, providerName, model, inTok, outTok, latencyMs, status, errMsg)
 }
 
 const maxVerbatimHistory = 6

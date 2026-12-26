@@ -105,15 +105,35 @@ export const api = {
     req<{ valid: boolean; model: string }>("/api/provider/validate", {
       method: "POST",
     }),
+  validateOpenRouter: () =>
+    req<{ valid: boolean; model: string }>("/api/provider/validate-openrouter", {
+      method: "POST",
+    }),
   getSettings: () =>
     req<{
       has_custom_key: boolean;
       key_preview: string;
+      has_custom_openrouter_key?: boolean;
+      openrouter_key_preview?: string;
+      openrouter_platform_ready?: boolean;
       preferred_model: string;
       preferred_tts_model: string;
       platform_configured: boolean;
       email_alerts_ready: boolean;
     }>("/api/settings"),
+  saveOpenRouterKey: (apiKey: string) =>
+    req<{ has_custom_openrouter_key: boolean; openrouter_key_preview: string }>(
+      "/api/settings/openrouter-key",
+      {
+        method: "PUT",
+        body: JSON.stringify({ api_key: apiKey }),
+      }
+    ),
+  deleteOpenRouterKey: () =>
+    req<{ has_custom_openrouter_key: boolean; openrouter_key_preview: string }>(
+      "/api/settings/openrouter-key",
+      { method: "DELETE" }
+    ),
   saveAPIKey: (apiKey: string) =>
     req<{ has_custom_key: boolean; key_preview: string }>(
       "/api/settings/api-key",
@@ -137,6 +157,33 @@ export const api = {
     req<{ summary: DashboardStats; recent_usage: APIUsage[]; model: string }>(
       "/api/analytics"
     ),
+  getRateLimits: (days: 1 | 7 | 28 = 28) =>
+    req<{
+      days: number;
+      is_admin: boolean;
+      models: Array<{
+        model: string;
+        display_name: string;
+        category: string;
+        rpm_limit: number;
+        tpm_limit: number;
+        rpd_limit: number;
+        peak_rpm: number;
+        peak_tpm: number;
+        rpd_used: number;
+        total_used: number;
+      }>;
+    }>(`/api/rate-limits?days=${days}`),
+  updateModelLimit: (payload: {
+    model: string;
+    rpm_limit: number;
+    tpm_limit: number;
+    rpd_limit: number;
+  }) =>
+    req<{ updated: boolean }>("/api/admin/model-limits", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 
   listAgents: () => req<Agent[]>("/api/agents"),
   createAgent: (data: Partial<Agent>) =>
