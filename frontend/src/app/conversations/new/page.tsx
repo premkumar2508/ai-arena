@@ -181,6 +181,7 @@ export default function NewConversationPage() {
               <ModelSelect
                 value={modelA}
                 onChange={setModelA}
+                chatOnly
                 className="w-full rounded-lg border border-blue-500/30 bg-surface-2 px-3 py-2 text-xs outline-none focus:border-blue-500"
               />
             </div>
@@ -207,6 +208,7 @@ export default function NewConversationPage() {
               <ModelSelect
                 value={modelB}
                 onChange={setModelB}
+                chatOnly
                 className="w-full rounded-lg border border-violet-500/30 bg-surface-2 px-3 py-2 text-xs outline-none focus:border-violet-500"
               />
             </div>

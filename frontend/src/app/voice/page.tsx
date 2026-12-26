@@ -583,6 +583,7 @@ function VoiceCallStudioInner() {
                   <ModelSelect
                     value={geminiVoiceModel}
                     onChange={setGeminiVoiceModel}
+                    voiceOnly
                     className="w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs outline-none"
                   />
                 </div>
@@ -985,8 +986,12 @@ function VoiceCallStudioInner() {
               <ModelSelect
                 value={modelA}
                 onChange={setModelA}
+                chatOnly
                 className="w-full rounded-lg border border-blue-500/30 bg-surface-2 px-2.5 py-1.5 text-[11px] outline-none"
               />
+              <p className="text-[10px] text-muted">
+                Chat brain model · pick TTS voice in Voice Settings
+              </p>
             </div>
             <div className="space-y-1.5">
               <label className="block text-[11px] font-medium text-violet-400">
@@ -1010,8 +1015,12 @@ function VoiceCallStudioInner() {
               <ModelSelect
                 value={modelB}
                 onChange={setModelB}
+                chatOnly
                 className="w-full rounded-lg border border-violet-500/30 bg-surface-2 px-2.5 py-1.5 text-[11px] outline-none"
               />
+              <p className="text-[10px] text-muted">
+                Chat brain model · pick TTS voice in Voice Settings
+              </p>
             </div>
             <div>
               <label className="mb-1 block text-[11px] font-medium text-muted">

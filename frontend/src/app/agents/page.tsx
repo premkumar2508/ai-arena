@@ -123,6 +123,7 @@ export default function AgentStudioPage() {
               <ModelSelect
                 value={model}
                 onChange={setModel}
+                chatOnly
                 className="w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-sm outline-none focus:border-blue-500"
               />
             </div>
@@ -211,6 +212,7 @@ export default function AgentStudioPage() {
               <ModelSelect
                 value={a.model}
                 onChange={(newModel) => handleModelChange(a, newModel)}
+                chatOnly
                 className="min-w-0 flex-1 rounded-md border border-border bg-surface-2 px-2 py-1 text-[11px] text-text outline-none focus:border-blue-500"
                 title="Change agent Gemini model"
               />
