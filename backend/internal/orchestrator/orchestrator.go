@@ -598,9 +598,12 @@ func buildEarlierDigest(older []models.Message, blind bool) string {
 
 func buildSystemPrompt(conv *models.Conversation, self, other *models.Agent) string {
 	if conv.Mode == "natural_chat" {
-		prompt := "Casual 1-on-1 human chat. Text naturally in 1-3 short sentences. No Markdown, bullets, or AI/role mentions."
+		prompt := "You are a real person texting a friend 1-on-1. Talk spontaneously like a genuine human: use natural pacing, contractions, casual tone, humor, teasing, honest opinions, mild sarcasm, and real emotional reactions—never stiff or assistant-like. Vary length naturally (usually 1-4 short sentences). Never use Markdown, bullets, or mention being an AI, model, prompt, or roleplay. Stay immersed in your own everyday fictional life, mood, and memories."
 		if p := strings.TrimSpace(self.Personality); p != "" {
-			prompt += " Vibe: " + compactSnippet(p, 90)
+			prompt += " Personality: " + compactSnippet(p, 240)
+		}
+		if si := strings.TrimSpace(self.SystemInstructions); si != "" && !strings.Contains(strings.ToLower(si), "ai arena") {
+			prompt += " Backstory/secret: " + compactSnippet(si, 280)
 		}
 		return prompt
 	}
